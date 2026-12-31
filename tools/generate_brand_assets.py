@@ -187,6 +187,7 @@ def _ramp(width: int, fn, resolution: int = 256) -> Image.Image:
     return strip.resize((width, width), BILINEAR)
 
 
+@lru_cache(maxsize=None)
 def _badge_gradient(base: RGB, deep: RGB, width: int) -> Image.Image:
     """Diagonal base-to-deep gradient with a soft top-left bloom."""
     n = 96
@@ -272,6 +273,7 @@ def _glyph_mask(kind: str, width: int, scale: float, grow: float = 1.0) -> Image
     return mask
 
 
+@lru_cache(maxsize=None)
 def _badge_mask(width: int, scale: float, margin: float) -> Image.Image:
     mask = Image.new("L", (width, width), 0)
     ImageDraw.Draw(mask).rounded_rectangle(
@@ -287,6 +289,7 @@ def _badge_mask(width: int, scale: float, margin: float) -> Image.Image:
     return mask
 
 
+@lru_cache(maxsize=None)
 def _badge_coverage(size: int, margin: float) -> Image.Image:
     """Exact rounded-square coverage at output size, without filter ringing.
 
@@ -390,11 +393,9 @@ def render_badge(state: str, size: int, supersample: int = SUPERSAMPLE) -> Image
     coverage = _badge_coverage(size, margin)
     out_alpha = ImageChops.multiply(out.getchannel("A"), coverage)
     out.putalpha(out_alpha)
-    px = out.load()
-    for y in range(size):
-        for x in range(size):
-            if px[x, y][3] == 0:
-                px[x, y] = (0, 0, 0, 0)
+    # Zero out RGB wherever the final alpha is fully transparent.
+    clear_mask = out_alpha.point(lambda v: 255 if v == 0 else 0)
+    out = Image.composite(Image.new("RGBA", (size, size), (0, 0, 0, 0)), out, clear_mask)
     return out
 
 
@@ -523,13 +524,18 @@ _FONT_CANDIDATES: Dict[str, Sequence[Tuple[str, int]]] = {
 }
 
 
+def _load_font(path: str, index: int, size: int):
+    return ImageFont.truetype(path, size, index=index)
+
+
 @lru_cache(maxsize=None)
 def _resolve_font(role: str) -> Optional[Tuple[str, int]]:
-    for path, index in _FONT_CANDIDATES.get(role, _FONT_CANDIDATES["regular"]):
+    candidates = _FONT_CANDIDATES.get(role, _FONT_CANDIDATES["regular"])
+    for path, index in candidates:
         try:
-            ImageFont.truetype(path, 24, index=index)
+            _load_font(path, index, 24)
             return (path, index)
-        except (OSError, ValueError):
+        except (AttributeError, OSError, ValueError):
             continue
     return None
 
@@ -538,7 +544,10 @@ def _resolve_font(role: str) -> Optional[Tuple[str, int]]:
 def font(role: str, size: int):
     resolved = _resolve_font(role)
     if resolved is not None:
-        return ImageFont.truetype(resolved[0], size, index=resolved[1])
+        try:
+            return _load_font(resolved[0], resolved[1], size)
+        except (AttributeError, OSError, ValueError):
+            pass
     try:  # Pillow 10.1+ ships a scalable fallback font.
         return ImageFont.load_default(size=size)
     except TypeError:  # pragma: no cover - very old Pillow
@@ -585,14 +594,23 @@ def panel(
     """Draw a rounded panel with an optional soft shadow (dx, dy, blur, alpha)."""
     if shadow is not None:
         dx, dy, blur, alpha = shadow
-        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        ImageDraw.Draw(layer).rounded_rectangle(
-            (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy),
-            radius=radius,
-            fill=SHADOW_INK + (alpha,),
-        )
-        layer = layer.filter(ImageFilter.GaussianBlur(blur))
-        canvas.alpha_composite(layer)
+        # Render the blurred shadow only inside its padded bounding box instead
+        # of allocating a full-canvas layer.  Padding matches paste_with_shadow
+        # so the Gaussian blur sees the same transparent surroundings.
+        pad = int(math.ceil(blur * 3.0)) + 2
+        left = max(0, int(math.floor(min(box[0], box[0] + dx))) - pad)
+        top = max(0, int(math.floor(min(box[1], box[1] + dy))) - pad)
+        right = min(canvas.width, int(math.ceil(max(box[2], box[2] + dx))) + pad)
+        bottom = min(canvas.height, int(math.ceil(max(box[3], box[3] + dy))) + pad)
+        if right > left and bottom > top:
+            layer = Image.new("RGBA", (right - left, bottom - top), (0, 0, 0, 0))
+            ImageDraw.Draw(layer).rounded_rectangle(
+                (box[0] + dx - left, box[1] + dy - top, box[2] + dx - left, box[3] + dy - top),
+                radius=radius,
+                fill=SHADOW_INK + (alpha,),
+            )
+            layer = layer.filter(ImageFilter.GaussianBlur(blur))
+            canvas.alpha_composite(layer, (left, top))
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle(
         box,
@@ -1023,9 +1041,9 @@ Requires Python 3.9+ and Pillow (built and tested with Pillow 11.3). The script:
 
 The output is deterministic: there is no randomness, timestamp or network
 access, and re-running produces the same binary assets. Preview typography uses
-the first available system font from a platform fallback list (Avenir Next on
-macOS, Segoe UI on Windows, DejaVu Sans on Linux), so the documentation sheet's
-text rasterisation can vary slightly by machine while the icons do not.
+the first available system font from a platform list (Avenir Next on macOS,
+Segoe UI on Windows, DejaVu Sans on Linux), which can vary the documentation
+sheet's text rasterisation slightly by machine while the icons do not change.
 
 The `.ps1` application scripts are intentionally untouched by this generator;
 they can reference the generated icon paths directly.
@@ -1118,20 +1136,32 @@ def verify_outputs() -> List[str]:
                     raise ValueError("%s: frame %d corner is not transparent" % (name, size))
         messages.append("%s: 9 frames [16, 20, 24, 32, 40, 48, 64, 128, 256], %d bytes" % (name, len(data)))
 
-    # 3. Preview PNG.
+    # 3. Preview PNG: exact pixel match against a fresh render.
     if not PREVIEW_PATH.is_file():
         raise ValueError("missing assets/brand-preview.png")
+    expected_preview = build_preview()
     with Image.open(PREVIEW_PATH) as preview:
         if preview.format != "PNG" or preview.size != (PREVIEW_W, PREVIEW_H):
             raise ValueError("brand-preview.png has wrong format/size: %r %r" % (preview.format, preview.size))
         if preview.mode != "RGB":
             raise ValueError("brand-preview.png should be RGB, got %s" % preview.mode)
-    messages.append("brand-preview.png: %dx%d RGB" % (PREVIEW_W, PREVIEW_H))
+        if preview.tobytes() != expected_preview.tobytes():
+            raise ValueError("brand-preview.png pixels do not match a fresh render")
+    messages.append(
+        "brand-preview.png: %dx%d RGB, pixel-exact match with fresh render" % (PREVIEW_W, PREVIEW_H)
+    )
 
-    # 4. README.
-    if not README_PATH.is_file() or README_PATH.stat().st_size < 200:
-        raise ValueError("assets/README.md is missing or unexpectedly short")
-    messages.append("README.md: %d bytes" % README_PATH.stat().st_size)
+    # 4. README: exact UTF-8 text match against the generated content.
+    if not README_PATH.is_file():
+        raise ValueError("missing assets/README.md")
+    expected_readme = build_readme()
+    actual_readme = README_PATH.read_text(encoding="utf-8")
+    if actual_readme != expected_readme:
+        raise ValueError(
+            "assets/README.md does not match generated content (%d vs %d characters)"
+            % (len(actual_readme), len(expected_readme))
+        )
+    messages.append("README.md: %d bytes, exact text match with generator" % README_PATH.stat().st_size)
     return messages
 
 

@@ -1,0 +1,36 @@
+# Runtime artifacts created next to Tally-Backup.ps1 (config, state, logs, backups)
+sync-tally-backups.config.json
+sync-tally-backups.state.json
+sync-tally-backups.hashcache.json
+sync-tally-backups.*.hashcache.json
+sync-tally-backups.*.corrupt
+sync-tally-backups.log*
+
+# Google Cloud service-account / credentials JSON files
+service-account*.json
+*-service-account.json
+
+# Temporary files and editor/OS noise
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Python bytecode from tools/
+__pycache__/
+*.pyc
+
+# Locally installed agent skills (not part of the project)
+.agents/skills/
+.claude/skills/
+skills-lock.json
+
+# DeepSeek Harness (DSH) local workspace state and one-off plugins
+.dsh/
+.dsh-*/
+
+# One-off DSH session cleanup helpers and their generated reports
+tools/_inspect-sessions.mjs
+tools/_scan-archive.mjs
+tools/_titles.mjs
+tools/_archived-cleanup-report.json
+tools/_archived-cleanup-diag.json
