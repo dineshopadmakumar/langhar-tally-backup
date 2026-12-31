@@ -9,6 +9,25 @@ function Get-CloudLogEventName {
     return 'sync_log'
 }
 
+function ConvertTo-CloudLogLabelValue {
+    param([AllowEmptyString()][string]$Value = '')
+
+    if (-not $Value -or -not $Value.Trim()) {
+        return ''
+    }
+    $decomposed = $Value.Trim().Normalize([System.Text.NormalizationForm]::FormD)
+    $withoutMarks = [regex]::Replace($decomposed, '\p{Mn}', '')
+    # Cloud Logging labels allow only lowercase letters, digits, underscores and
+    # dashes (max 63 chars). Machine names such as "DESKTOP-ABC123" would
+    # otherwise make the whole entries:write request fail with HTTP 400.
+    $label = [regex]::Replace($withoutMarks.ToLowerInvariant(), '[^a-z0-9_-]+', '-')
+    $label = $label.Trim([char[]]@('-', '_'))
+    if ($label.Length -gt 63) {
+        $label = $label.Substring(0, 63).TrimEnd([char[]]@('-', '_'))
+    }
+    return $label
+}
+
 function Get-SyncDurationMs {
     if ($script:SyncStartedAtUtc) {
         try {
@@ -160,14 +179,17 @@ function Send-CloudLogEntries {
             }
         }
         $labels = [ordered]@{ application = 'tally-backup' }
-        if ($machineName) {
-            $labels['host'] = [string]$machineName
+        $hostLabel = ConvertTo-CloudLogLabelValue -Value ([string]$machineName)
+        if ($hostLabel) {
+            $labels['host'] = $hostLabel
         }
-        if ($script:CloudCompanySegment) {
-            $labels['company'] = [string]$script:CloudCompanySegment
+        $companyLabel = ConvertTo-CloudLogLabelValue -Value ([string]$script:CloudCompanySegment)
+        if ($companyLabel) {
+            $labels['company'] = $companyLabel
         }
-        if ($script:SyncRunId) {
-            $labels['run_id'] = [string]$script:SyncRunId
+        $runIdLabel = ConvertTo-CloudLogLabelValue -Value ([string]$script:SyncRunId)
+        if ($runIdLabel) {
+            $labels['run_id'] = $runIdLabel
         }
         $insertId = ''
         if ($entry.PSObject.Properties['InsertId'] -and $entry.InsertId) {
@@ -532,6 +554,7 @@ function Get-CloudLogFlushWorkerScript {
         'ConvertFrom-Pkcs1PrivateKey',
         'ConvertFrom-Pkcs8PrivateKey',
         'ConvertTo-Base64Url',
+        'ConvertTo-CloudLogLabelValue',
         'Get-ApiErrorInfo',
         'Get-AuthToken',
         'Get-CloudLogEventName',

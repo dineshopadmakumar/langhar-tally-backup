@@ -26,7 +26,8 @@ BeforeAll {
         'Get-SyncErrorType',
         'Resolve-ComparablePath',
         'Test-PathIsWithin',
-        'Get-CloudLogEventName'
+        'Get-CloudLogEventName',
+        'ConvertTo-CloudLogLabelValue'
     )
     $definitions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
     foreach ($definition in $definitions) {
@@ -253,6 +254,27 @@ Describe 'Get-BackupFingerprint' {
         $changedFiles = @([System.IO.FileInfo[]](Get-ChildItem -LiteralPath $root -File | Sort-Object FullName))
         $hash3 = Get-BackupFingerprint -Files $changedFiles -RootPath $root
         $hash3 | Should -Not -Be $hash1
+    }
+}
+
+Describe 'ConvertTo-CloudLogLabelValue' {
+    It 'lowercases machine names so Cloud Logging labels stay valid' {
+        ConvertTo-CloudLogLabelValue -Value 'DESKTOP-4F2K9LQ' | Should -Be 'desktop-4f2k9lq'
+    }
+
+    It 'replaces invalid characters and trims separators' {
+        ConvertTo-CloudLogLabelValue -Value '  My.Laptop/01  ' | Should -Be 'my-laptop-01'
+    }
+
+    It 'returns empty for empty input' {
+        ConvertTo-CloudLogLabelValue -Value '' | Should -Be ''
+        ConvertTo-CloudLogLabelValue -Value '   ' | Should -Be ''
+    }
+
+    It 'truncates to 63 characters' {
+        $label = ConvertTo-CloudLogLabelValue -Value ('A' * 80)
+        $label.Length | Should -Be 63
+        $label | Should -Match '^[a-z0-9_-]+$'
     }
 }
 
