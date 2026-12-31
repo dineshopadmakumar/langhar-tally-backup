@@ -24,7 +24,10 @@ Modes:
   Sync (-Sync)
     Uploads a completed backup folder to GCS as a daily snapshot and writes a
     _SUCCESS.json marker. Sync mode is also selected automatically when sync parameters
-    are supplied without -Tray.
+    are supplied without -Tray. When -ResultPath is supplied, a JSON result
+    (Status, Message, SnapshotUri, FileCount, CompanyName, TimestampUtc) is written
+    atomically. Exit codes: 0 = success or dry run, 1 = error, 2 = pending (files
+    still changing), 3 = unchanged (already uploaded), 4 = another sync is running.
 
 Launcher examples:
   .\Tally-Backup.ps1
@@ -63,8 +66,11 @@ Bucket layout inside the bucket (default gs://langhar-tally-backup):
   <backup-folder> is the folder structure below the source path (for example
   FY 26-27), or the source folder's own name when files sit directly in it.
 
-Snapshots are never deleted automatically; manage their lifecycle on the bucket
-or company folder separately.
+Complete snapshots are never deleted automatically; manage their lifecycle on the
+bucket or company folder separately. Partial objects from a failed upload are cleaned
+up best-effort; if cleanup is not possible a _FAILED.json marker is written into the
+incomplete snapshot prefix so consumers can ignore it. Only _SUCCESS.json marks a
+complete snapshot.
 
 Cloud logging
   Each sync archives its run log to Cloud Storage under <company-name>/_logs. Use
@@ -111,7 +117,9 @@ param(
 
     [string]$LogPath = '',
 
-    [string]$StatePath = ''
+    [string]$StatePath = '',
+
+    [string]$ResultPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -176,7 +184,7 @@ if (-not $isSyncMode -and -not $isTrayMode) {
     $syncParameterNames = @(
         'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
         'GcpProjectId', 'LogBucketUri', 'NoCloudLogging', 'NoLogArchive',
-        'StableMinutes', 'DryRun', 'LogPath', 'StatePath'
+        'StableMinutes', 'DryRun', 'LogPath', 'StatePath', 'ResultPath'
     )
     foreach ($parameterName in $syncParameterNames) {
         if ($PSBoundParameters.ContainsKey($parameterName)) {
@@ -280,6 +288,52 @@ function Write-LauncherLog {
         $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::AppendAllText($LogPath, ('{0} {1}{2}' -f $timestamp, $Message, [System.Environment]::NewLine), $utf8NoBom)
+    }
+    catch { }
+}
+
+function Write-SyncResultFile {
+    param(
+        [AllowEmptyString()][string]$Path = '',
+        [Parameter(Mandatory = $true)][string]$Status,
+        [AllowEmptyString()][string]$Message = '',
+        [AllowEmptyString()][string]$SnapshotUri = '',
+        $FileCount = $null,
+        [AllowEmptyString()][string]$CompanyName = ''
+    )
+
+    if (-not $Path -or -not $Path.Trim()) {
+        return
+    }
+    try {
+        $targetPath = $Path.Trim()
+        $directory = Split-Path -Parent $targetPath
+        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        }
+        $fileCountValue = $null
+        if ($null -ne $FileCount) {
+            $fileCountValue = [int]$FileCount
+        }
+        $payload = [ordered]@{
+            Status      = $Status
+            Message     = [string]$Message
+            SnapshotUri = [string]$SnapshotUri
+            FileCount   = $fileCountValue
+            CompanyName = [string]$CompanyName
+            TimestampUtc = [DateTime]::UtcNow.ToString('o')
+        } | ConvertTo-Json -Depth 4
+        $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($tempPath, $payload, $utf8NoBom)
+            Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
+        }
+        finally {
+            if (Test-Path -LiteralPath $tempPath) {
+                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     catch { }
 }
@@ -673,8 +727,10 @@ function Test-MetadataServerAvailable {
 }
 
 function Get-ConfiguredCredentialStatus {
+    param([switch]$IgnoreConfig)
+
     $explicitPath = ''
-    if ($script:Config) {
+    if (-not $IgnoreConfig -and $script:Config) {
         $explicitPath = [string]$script:Config.ServiceAccountJson
     }
     if (-not $explicitPath -or -not $explicitPath.Trim()) {
@@ -696,17 +752,6 @@ function Get-ConfiguredCredentialStatus {
         return [pscustomobject]@{ Ready = $true; Source = 'metadata'; Path = '' }
     }
     return [pscustomobject]@{ Ready = $false; Source = 'none'; Path = '' }
-}
-
-function Test-AdcOrMetadataAvailable {
-    $envPath = [string]$env:GOOGLE_APPLICATION_CREDENTIALS
-    if ($envPath -and $envPath.Trim()) {
-        return (Test-Path -LiteralPath $envPath.Trim() -PathType Leaf)
-    }
-    if (Get-GcloudAdcPath) {
-        return $true
-    }
-    return (Test-MetadataServerAvailable)
 }
 
 function Initialize-LogFile {
@@ -771,7 +816,7 @@ function Get-CloudLogEventName {
     if ($Message.StartsWith('ERROR:', [System.StringComparison]::Ordinal)) { return 'sync_failed' }
     if ($Message.StartsWith('Sync completed:', [System.StringComparison]::Ordinal)) { return 'sync_completed' }
     if ($Message.StartsWith('Skipped:', [System.StringComparison]::Ordinal)) { return 'sync_skipped' }
-    if ($Message.StartsWith('Syncing company', [System.StringComparison]::Ordinal)) { return 'sync_started' }
+    if ($Message.StartsWith('Syncing backup folder', [System.StringComparison]::Ordinal)) { return 'sync_started' }
     return 'sync_log'
 }
 
@@ -998,7 +1043,7 @@ function Complete-CloudLogging {
             Send-LogArchive -Entries $entries
         }
         catch {
-            Write-LocalLogWarning ('GCS log archive upload failed: {0}' -f $_.Exception.Message)
+            Write-Log ('WARNING: GCS log archive upload failed: {0}' -f $_.Exception.Message)
         }
     }
 
@@ -1012,23 +1057,55 @@ function Complete-CloudLogging {
             }
         }
         catch {
-            Write-LocalLogWarning ('Cloud Logging write failed: {0}' -f $_.Exception.Message)
+            Write-Log ('WARNING: Cloud Logging write failed: {0}' -f $_.Exception.Message)
         }
     }
 }
 
+function Test-IsVolatileFilePath {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path)
+
+    if (-not $Path) {
+        return $false
+    }
+    $leaf = Split-Path -Leaf $Path
+    if (-not $leaf) {
+        return $false
+    }
+    $lowerLeaf = $leaf.ToLowerInvariant()
+    if ($lowerLeaf -eq '.ds_store' -or $lowerLeaf -eq 'thumbs.db') {
+        return $true
+    }
+    if ($leaf.StartsWith('~$', [System.StringComparison]::Ordinal)) {
+        return $true
+    }
+    if ($lowerLeaf.EndsWith('.tmp') -or $lowerLeaf.EndsWith('.temp') -or $lowerLeaf.EndsWith('.lck') -or $lowerLeaf.EndsWith('.lock') -or $lowerLeaf.EndsWith('.crdownload') -or $lowerLeaf.EndsWith('.part')) {
+        return $true
+    }
+    return $false
+}
+
+function Get-BackupSourceFiles {
+    param([Parameter(Mandatory = $true)][string]$SourcePath)
+
+    return @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force | Where-Object { -not (Test-IsVolatileFilePath -Path $_.FullName) } | Sort-Object FullName)
+}
+
 function Get-BackupFingerprint {
     param(
-        [Parameter(Mandatory = $true)][System.IO.FileInfo[]]$Files,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.IO.FileInfo[]]$Files,
         [Parameter(Mandatory = $true)][string]$RootPath,
         [switch]$Presorted
     )
 
     $root = $RootPath.TrimEnd([char[]]@('\', '/'))
     $manifest = New-Object System.Text.StringBuilder
-    $orderedFiles = $Files
-    if (-not $Presorted) {
-        $orderedFiles = @($Files | Sort-Object FullName)
+    $orderedFiles = @()
+    if ($null -ne $Files) {
+        $orderedFiles = $Files
+        if (-not $Presorted) {
+            $orderedFiles = @($Files | Sort-Object FullName)
+        }
     }
     foreach ($file in $orderedFiles) {
         $relativePath = $file.FullName.Substring($root.Length).TrimStart([char[]]@('\', '/'))
@@ -1201,34 +1278,26 @@ function ConvertFrom-PemPrivateKey {
 }
 
 function Read-ServiceAccount {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    try {
-        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
-        $json = $raw | ConvertFrom-Json -ErrorAction Stop
-    }
-    catch {
-        throw "Service account JSON could not be read: $Path ($($_.Exception.Message))"
-    }
-    if ($null -eq $json) {
-        throw "Service account JSON is empty: $Path"
-    }
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)]$Json
+    )
 
     $clientEmail = ''
-    if ($json.PSObject.Properties['client_email'] -and $json.client_email) {
-        $clientEmail = [string]$json.client_email
+    if ($Json.PSObject.Properties['client_email'] -and $Json.client_email) {
+        $clientEmail = [string]$Json.client_email
     }
     $privateKey = ''
-    if ($json.PSObject.Properties['private_key'] -and $json.private_key) {
-        $privateKey = [string]$json.private_key
+    if ($Json.PSObject.Properties['private_key'] -and $Json.private_key) {
+        $privateKey = [string]$Json.private_key
     }
     if (-not $clientEmail -or -not $privateKey) {
         throw "Service account JSON is missing client_email or private_key: $Path"
     }
     $defaultTokenUri = 'https://oauth2.googleapis.com/token'
     $tokenUri = $defaultTokenUri
-    if ($json.PSObject.Properties['token_uri'] -and $json.token_uri) {
-        $candidateTokenUri = ([string]$json.token_uri).Trim()
+    if ($Json.PSObject.Properties['token_uri'] -and $Json.token_uri) {
+        $candidateTokenUri = ([string]$Json.token_uri).Trim()
         $tokenUriTrusted = $false
         try {
             $parsedTokenUri = [Uri]$candidateTokenUri
@@ -1250,8 +1319,8 @@ function Read-ServiceAccount {
         }
     }
     $projectId = ''
-    if ($json.PSObject.Properties['project_id'] -and $json.project_id) {
-        $projectId = [string]$json.project_id
+    if ($Json.PSObject.Properties['project_id'] -and $Json.project_id) {
+        $projectId = [string]$Json.project_id
     }
 
     return [pscustomobject]@{
@@ -1329,7 +1398,7 @@ function Read-GoogleCredential {
     }
 
     if ($credentialType -eq 'service_account') {
-        return (Read-ServiceAccount -Path $Path)
+        return (Read-ServiceAccount -Path $Path -Json $json)
     }
     if ($credentialType -eq 'authorized_user') {
         return (Read-AuthorizedUserCredential -Path $Path -Json $json)
@@ -1892,6 +1961,83 @@ function Invoke-GcsJsonRequest {
     }
 }
 
+function New-GcsResumableSession {
+    param(
+        [Parameter(Mandatory = $true)][System.Net.Http.HttpClient]$Client,
+        [Parameter(Mandatory = $true)][string]$InitUri,
+        [Parameter(Mandatory = $true)][string]$Metadata,
+        [Parameter(Mandatory = $true)][string]$ObjectName
+    )
+
+    $attempt = 0
+    $forceRefresh = $false
+    $sessionUri = ''
+    while (-not $sessionUri) {
+        $attempt++
+        $token = Get-AuthToken -ForceRefresh:$forceRefresh
+        $forceRefresh = $false
+        $request = $null
+        $content = $null
+        $response = $null
+        $errorInfo = $null
+        try {
+            $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$InitUri)
+            [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
+            [void]$request.Headers.TryAddWithoutValidation('X-Upload-Content-Type', 'application/octet-stream')
+            $metadataBytes = [System.Text.Encoding]::UTF8.GetBytes($Metadata)
+            $content = [System.Net.Http.ByteArrayContent]::new($metadataBytes)
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/json; charset=utf-8')
+            $request.Content = $content
+            $response = Invoke-HttpClientRequest -Client $Client -Request $request -TimeoutSec 120
+            $statusCode = [int]$response.StatusCode
+            if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                $location = Get-ResponseHeaderValue -Headers $response.Headers -Name 'Location'
+                if ($location) {
+                    $sessionUri = $location
+                }
+                else {
+                    $errorInfo = [pscustomobject]@{
+                        StatusCode = 0
+                        Message    = 'The resumable upload session did not return a Location header.'
+                        RetryAfter = ''
+                    }
+                }
+            }
+            else {
+                $errorInfo = Get-HttpResponseErrorInfo -Response $response
+            }
+        }
+        catch {
+            $errorInfo = [pscustomobject]@{
+                StatusCode = 0
+                Message    = $_.Exception.Message
+                RetryAfter = ''
+            }
+        }
+        finally {
+            if ($response) { try { $response.Dispose() } catch { } }
+            if ($content) { try { $content.Dispose() } catch { } }
+            if ($request) { try { $request.Dispose() } catch { } }
+        }
+        if ($sessionUri) {
+            break
+        }
+        if ($null -eq $errorInfo) {
+            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload session creation failed.'; RetryAfter = '' }
+        }
+        if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
+            $forceRefresh = $true
+            continue
+        }
+        if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
+            Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
+            continue
+        }
+        throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+    }
+    return $sessionUri
+}
+
 function Send-GcsFile {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
@@ -1978,77 +2124,15 @@ function Send-GcsFile {
     # Larger files use a resumable session created once and resumed by offset.
     $initUri = '{0}/b/{1}/o?uploadType=resumable' -f $script:GcsUploadBase, $encodedBucket
     $metadata = [ordered]@{ name = $ObjectName } | ConvertTo-Json -Compress
-    $attempt = 0
     $forceRefresh = $false
-    $sessionUri = ''
-    while (-not $sessionUri) {
-        $attempt++
-        $token = Get-AuthToken -ForceRefresh:$forceRefresh
-        $forceRefresh = $false
-        $request = $null
-        $content = $null
-        $response = $null
-        $errorInfo = $null
-        try {
-            $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$initUri)
-            [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
-            [void]$request.Headers.TryAddWithoutValidation('X-Upload-Content-Type', 'application/octet-stream')
-            $metadataBytes = [System.Text.Encoding]::UTF8.GetBytes($metadata)
-            $content = [System.Net.Http.ByteArrayContent]::new($metadataBytes)
-            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/json; charset=utf-8')
-            $request.Content = $content
-            $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec 120
-            $statusCode = [int]$response.StatusCode
-            if ($statusCode -ge 200 -and $statusCode -lt 300) {
-                $location = Get-ResponseHeaderValue -Headers $response.Headers -Name 'Location'
-                if ($location) {
-                    $sessionUri = $location
-                }
-                else {
-                    $errorInfo = [pscustomobject]@{
-                        StatusCode = 0
-                        Message    = 'The resumable upload session did not return a Location header.'
-                        RetryAfter = ''
-                    }
-                }
-            }
-            else {
-                $errorInfo = Get-HttpResponseErrorInfo -Response $response
-            }
-        }
-        catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
-        }
-        finally {
-            if ($response) { try { $response.Dispose() } catch { } }
-            if ($content) { try { $content.Dispose() } catch { } }
-            if ($request) { try { $request.Dispose() } catch { } }
-        }
-        if ($sessionUri) {
-            break
-        }
-        if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload session creation failed.'; RetryAfter = '' }
-        }
-        if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
-            $forceRefresh = $true
-            continue
-        }
-        if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
-            Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
-            continue
-        }
-        throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
-    }
+    $sessionUri = New-GcsResumableSession -Client $client -InitUri $initUri -Metadata $metadata -ObjectName $ObjectName
 
     $committedOffset = [long]0
     $needsStatusQuery = $false
     $failureCount = 0
     $fullRangeConfirmCount = 0
+    $sessionRecreateCount = 0
+    $maxSessionRecreates = 2
     $maxNoProgressAttempts = [Math]::Max(1, [int]$script:MaxAttempts)
     while ($true) {
         $token = Get-AuthToken -ForceRefresh:$forceRefresh
@@ -2207,6 +2291,24 @@ function Send-GcsFile {
         }
 
         if ($null -ne $errorInfo) {
+            if ($errorInfo.StatusCode -eq 404 -or $errorInfo.StatusCode -eq 410) {
+                if ($sessionRecreateCount -lt $maxSessionRecreates) {
+                    $sessionRecreateCount++
+                    Write-LocalLogWarning ("Resumable upload session for '{0}' was lost (HTTP {1}); recreating session ({2}/{3})." -f $ObjectName, $errorInfo.StatusCode, $sessionRecreateCount, $maxSessionRecreates)
+                    try {
+                        $sessionUri = New-GcsResumableSession -Client $client -InitUri $initUri -Metadata $metadata -ObjectName $ObjectName
+                    }
+                    catch {
+                        throw ('Upload of ''{0}'' failed: could not recreate resumable upload session after HTTP {1}: {2}' -f $ObjectName, $errorInfo.StatusCode, $_.Exception.Message)
+                    }
+                    $committedOffset = [long]0
+                    $needsStatusQuery = $false
+                    $failureCount = 0
+                    $fullRangeConfirmCount = 0
+                    continue
+                }
+                throw ('Upload of ''{0}'' failed (HTTP {1}): resumable upload session expired and could not be recreated: {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+            }
             if ($errorInfo.StatusCode -eq 401) {
                 $failureCount++
                 if ($failureCount -lt $maxNoProgressAttempts) {
@@ -2247,6 +2349,101 @@ function Send-GcsFile {
         # A 308 with remaining bytes (or a status query showing partial progress):
         # continue the progress loop without counting it against the failure budget.
         continue
+    }
+}
+
+function Remove-GcsSnapshotObjects {
+    param(
+        [Parameter(Mandatory = $true)][string]$Bucket,
+        [Parameter(Mandatory = $true)][string]$SnapshotPrefix,
+        [Parameter(Mandatory = $true)][string]$JsonBase
+    )
+
+    $prefix = $SnapshotPrefix.TrimEnd('/')
+    if (-not $prefix) {
+        return $false
+    }
+    $prefixWithSlash = $prefix + '/'
+    $encodedBucket = [Uri]::EscapeDataString($Bucket)
+    $allRemoved = $true
+    $pageToken = ''
+    $pageCount = 0
+    do {
+        $pageCount++
+        if ($pageCount -gt 1000) {
+            return $false
+        }
+        $query = 'prefix={0}' -f [Uri]::EscapeDataString($prefixWithSlash)
+        if ($pageToken) {
+            $query += '&pageToken={0}' -f [Uri]::EscapeDataString($pageToken)
+        }
+        $listUri = '{0}/b/{1}/o?{2}' -f $JsonBase, $encodedBucket, $query
+        $listing = Invoke-GcsJsonRequest -Method Get -Uri $listUri -AllowNotFound
+        if ($null -eq $listing) {
+            return $allRemoved
+        }
+        if ($listing.PSObject.Properties['items'] -and $null -ne $listing.items) {
+            foreach ($item in @($listing.items)) {
+                $objectName = ''
+                if ($item.PSObject.Properties['name'] -and $item.name) {
+                    $objectName = [string]$item.name
+                }
+                if (-not $objectName) {
+                    continue
+                }
+                if (-not $objectName.StartsWith($prefixWithSlash, [System.StringComparison]::Ordinal)) {
+                    continue
+                }
+                $deleteUri = '{0}/b/{1}/o/{2}' -f $JsonBase, $encodedBucket, [Uri]::EscapeDataString($objectName)
+                try {
+                    [void](Invoke-GcsJsonRequest -Method Delete -Uri $deleteUri -AllowNotFound)
+                }
+                catch {
+                    $deleteError = Get-ApiErrorInfo -ErrorRecord $_
+                    if ($deleteError.StatusCode -ne 404) {
+                        # Missing delete permission or any other error leaves cleanup incomplete.
+                        $allRemoved = $false
+                    }
+                }
+            }
+        }
+        $pageToken = ''
+        if ($listing.PSObject.Properties['nextPageToken'] -and $listing.nextPageToken) {
+            $pageToken = [string]$listing.nextPageToken
+        }
+    } while ($pageToken)
+    return $allRemoved
+}
+
+function Send-GcsFailureMarker {
+    param(
+        [Parameter(Mandatory = $true)][string]$Bucket,
+        [Parameter(Mandatory = $true)][string]$SnapshotPrefix,
+        [Parameter(Mandatory = $true)][string]$ErrorMessage,
+        [int]$ExpectedFileCount = 0
+    )
+
+    $prefix = $SnapshotPrefix.TrimEnd('/')
+    if (-not $prefix) {
+        return
+    }
+    $payload = [ordered]@{
+        TimestampUtc      = [DateTime]::UtcNow.ToString('o')
+        Error             = [string]$ErrorMessage
+        ExpectedFileCount = [int]$ExpectedFileCount
+        SnapshotPrefix    = $prefix
+    } | ConvertTo-Json
+    $tempPath = Join-Path ([System.IO.Path]::GetTempPath()) ("tally-backup-failed-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tempPath, $payload, $utf8NoBom)
+        $markerLength = [long](Get-Item -LiteralPath $tempPath).Length
+        Send-GcsFile -Bucket $Bucket -ObjectName ("{0}/_FAILED.json" -f $prefix) -FilePath $tempPath -Length $markerLength
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -3575,7 +3772,7 @@ function Show-SettingsDialog {
             }
             $fullServiceAccount = ''
             if (-not $serviceAccountText) {
-                if (-not (Test-AdcOrMetadataAvailable)) {
+                if (-not ((Get-ConfiguredCredentialStatus -IgnoreConfig).Ready)) {
                     $answer = [System.Windows.Forms.MessageBox]::Show($dialogForm, "No Google Cloud credentials were found on this computer.`n`nRun 'gcloud auth application-default login' in a command prompt, or select a credentials JSON file instead.`n`nSave settings anyway?", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
                     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
                         $currentUi.TxtServiceAccount.Focus()
@@ -3598,28 +3795,16 @@ function Show-SettingsDialog {
                     return
                 }
                 $serviceAccountValid = $false
+                $serviceAccountError = ''
                 try {
-                    $serviceAccountData = Get-Content -LiteralPath $fullServiceAccount -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-                    if ($null -ne $serviceAccountData) {
-                        $credentialType = ''
-                        if ($serviceAccountData.PSObject.Properties['type'] -and $serviceAccountData.type) {
-                            $credentialType = [string]$serviceAccountData.type
-                        }
-                        if ($credentialType -eq 'authorized_user') {
-                            if ($serviceAccountData.client_id -and $serviceAccountData.client_secret -and $serviceAccountData.refresh_token) {
-                                $serviceAccountValid = $true
-                            }
-                        }
-                        elseif ($credentialType -eq 'service_account' -or -not $credentialType) {
-                            if ($serviceAccountData.client_email -and $serviceAccountData.private_key) {
-                                $serviceAccountValid = $true
-                            }
-                        }
-                    }
+                    $null = Read-GoogleCredential -Path $fullServiceAccount
+                    $serviceAccountValid = $true
                 }
-                catch { }
+                catch {
+                    $serviceAccountError = $_.Exception.Message
+                }
                 if (-not $serviceAccountValid) {
-                    [System.Windows.Forms.MessageBox]::Show($dialogForm, 'The selected file is not a supported Google Cloud credentials file. Choose a service account key (client_email and private_key) or a gcloud Application Default Credentials file (client_id, client_secret, and refresh_token).', 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                    [System.Windows.Forms.MessageBox]::Show($dialogForm, "The selected file is not a supported Google Cloud credentials file.`n`n$serviceAccountError`n`nChoose a service account key (client_email and private_key) or a gcloud Application Default Credentials file (client_id, client_secret, and refresh_token).", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
                     $currentUi.TxtServiceAccount.Focus()
                     return
                 }
@@ -3961,6 +4146,17 @@ function Start-SyncRun {
         '-LogPath', (ConvertTo-QuotedArgument $script:LogPath),
         '-StatePath', (ConvertTo-QuotedArgument $script:StatePath)
     )
+    if ($script:ResultPath) {
+        $arguments += @('-ResultPath', (ConvertTo-QuotedArgument $script:ResultPath))
+        try {
+            if (Test-Path -LiteralPath $script:ResultPath -PathType Leaf) {
+                Remove-Item -LiteralPath $script:ResultPath -Force -ErrorAction Stop
+            }
+        }
+        catch {
+            Write-LocalLogWarning ("Could not remove stale sync result '{0}': {1}" -f $script:ResultPath, $_.Exception.Message)
+        }
+    }
 
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $hostExe
@@ -3972,6 +4168,7 @@ function Start-SyncRun {
     $startInfo.WorkingDirectory = $script:AppDir
 
     $script:LogOffset = Get-FileLength -Path $script:LogPath
+    $script:SyncLaunchUtc = [DateTime]::UtcNow
     try {
         $script:SyncProcess = [System.Diagnostics.Process]::Start($startInfo)
         Update-TrayUi
@@ -4018,7 +4215,115 @@ function Complete-SyncRun {
         }
     )
 
-    if ($exitCode -ne 0) {
+    $result = $null
+    if ($script:ResultPath -and (Test-Path -LiteralPath $script:ResultPath -PathType Leaf)) {
+        try {
+            $rawResult = Get-Content -LiteralPath $script:ResultPath -Raw -Encoding UTF8 -ErrorAction Stop
+            if ($rawResult -and $rawResult.Trim()) {
+                $result = $rawResult | ConvertFrom-Json -ErrorAction Stop
+            }
+        }
+        catch {
+            $result = $null
+        }
+    }
+
+    # Ignore a stale result file left by an earlier run unless its timestamp is
+    # at least as new as the child process launch time.
+    if ($null -ne $result) {
+        $resultFresh = $false
+        if ($result.PSObject.Properties['TimestampUtc'] -and $result.TimestampUtc) {
+            try {
+                $resultTimestamp = [DateTime]::Parse([string]$result.TimestampUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                $resultUtc = $resultTimestamp.ToUniversalTime()
+                if ($null -ne $script:SyncLaunchUtc) {
+                    $resultFresh = ($resultUtc -ge ([DateTime]$script:SyncLaunchUtc).AddSeconds(-1))
+                }
+                else {
+                    $resultFresh = $true
+                }
+            }
+            catch {
+                $resultFresh = $false
+            }
+        }
+        if (-not $resultFresh) {
+            $result = $null
+        }
+    }
+
+    if ($null -ne $result -and $result.PSObject.Properties['Status'] -and $result.Status) {
+        $resultStatus = ([string]$result.Status).ToLowerInvariant()
+        $resultMessage = ''
+        if ($result.PSObject.Properties['Message'] -and $result.Message) {
+            $resultMessage = ([string]$result.Message).Trim()
+        }
+        if ($resultStatus -eq 'error') {
+            $detail = ([string]$resultMessage -replace '^ERROR:\s*', '').Trim()
+            if (-not $detail) {
+                $errorLine = $cleanLines | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1
+                if (-not $errorLine) {
+                    $errorLine = $cleanLines | Select-Object -Last 1
+                }
+                if ($errorLine) {
+                    $detail = ([string]$errorLine -replace '^ERROR:\s*', '').Trim()
+                }
+            }
+            if (-not $detail) {
+                $detail = "Sync failed with exit code $exitCode. See the log for details."
+            }
+            $script:LastResultKind = 'error'
+            $script:LastResultDetail = $detail
+            Update-TrayUi
+            Show-FailureNotification -Message $detail
+            return
+        }
+        if ($resultStatus -eq 'success' -or $resultStatus -eq 'dry_run') {
+            $script:LastResultKind = 'ok'
+            if ($resultMessage) {
+                $script:LastResultDetail = $resultMessage
+            }
+            else {
+                $completedLine = $cleanLines | Where-Object { $_ -match '^Sync completed:' } | Select-Object -Last 1
+                if ($completedLine) {
+                    $script:LastResultDetail = [string]$completedLine
+                }
+                else {
+                    $script:LastResultDetail = 'Sync completed.'
+                }
+            }
+            $script:LastNotifiedFailure = $null
+            Update-TrayUi
+            return
+        }
+        if ($resultStatus -eq 'unchanged' -or $resultStatus -eq 'pending' -or $resultStatus -eq 'already_running') {
+            $script:LastResultKind = 'skipped'
+            if ($resultMessage) {
+                $script:LastResultDetail = $resultMessage
+            }
+            else {
+                $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+                if ($skippedLine) {
+                    $script:LastResultDetail = [string]$skippedLine
+                }
+                else {
+                    $script:LastResultDetail = 'Skipped.'
+                }
+            }
+            Update-TrayUi
+            return
+        }
+    }
+
+    $isErrorExit = $false
+    if ($exitCode -eq 1) {
+        $isErrorExit = $true
+    }
+    elseif ($exitCode -ne 0 -and $exitCode -ne 2 -and $exitCode -ne 3 -and $exitCode -ne 4) {
+        $isErrorExit = $true
+    }
+
+    if ($isErrorExit) {
         $errorLine = $cleanLines | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1
         if (-not $errorLine) {
             $errorLine = $cleanLines | Select-Object -Last 1
@@ -4034,6 +4339,25 @@ function Complete-SyncRun {
         $script:LastResultDetail = $detail
         Update-TrayUi
         Show-FailureNotification -Message $detail
+        return
+    }
+
+    if ($exitCode -eq 2 -or $exitCode -eq 3 -or $exitCode -eq 4) {
+        $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+        if (-not $skippedLine) {
+            if ($exitCode -eq 2) {
+                $skippedLine = 'Skipped: files are still changing; waiting for the backup to finish.'
+            }
+            elseif ($exitCode -eq 3) {
+                $skippedLine = 'Skipped: this backup snapshot was already uploaded.'
+            }
+            else {
+                $skippedLine = 'Skipped: another sync is already running.'
+            }
+        }
+        $script:LastResultKind = 'skipped'
+        $script:LastResultDetail = [string]$skippedLine
+        Update-TrayUi
         return
     }
 
@@ -4139,12 +4463,36 @@ if ($isSyncMode) {
     $script:LogArchiveBasePrefix = ''
     $script:CloudRunStartedAt = Get-Date
     $script:GcsUploadBase = 'https://storage.googleapis.com/upload/storage/v1'
+    $script:GcsJsonBase = 'https://storage.googleapis.com/storage/v1'
     $script:GcsHttpClient = $null
     $script:MaxAttempts = 4
     $script:Credential = $null
     $script:AccessToken = ''
     $script:AccessTokenRefreshAt = [DateTime]::MinValue
     $script:CloudLoggingActive = -not [bool]$NoCloudLogging
+
+    $syncResultStatus = 'error'
+    $syncResultMessage = ''
+    $syncResultSnapshotUri = ''
+    $syncResultFileCount = $null
+    $syncResultCompany = ''
+    $syncResultPath = ''
+    $syncResultPathValid = $true
+    if ($ResultPath -and $ResultPath.Trim()) {
+        try {
+            $syncResultPath = Get-FullPath -Path $ResultPath.Trim()
+        }
+        catch {
+            $syncResultPath = $ResultPath.Trim()
+        }
+    }
+    $uploadStarted = $false
+    $uploadCompleted = $false
+    $snapshotPrefixes = New-Object System.Collections.Generic.List[string]
+    $bucketName = ''
+    $files = @()
+    $dailyUri = ''
+    $markerPath = ''
 
     # Cross-process mutex so tray-launched and manual syncs cannot overlap.
     $syncMutex = $null
@@ -4192,12 +4540,15 @@ if ($isSyncMode) {
         }
     }
     if (-not $syncMutexAcquired) {
-        Write-Log 'Skipped: another sync is already running.'
+        $syncResultStatus = 'already_running'
+        $syncResultMessage = 'Skipped: another sync is already running.'
+        Write-Log $syncResultMessage
         try {
             if ($syncMutex) { $syncMutex.Dispose() }
         }
         catch { }
-        exit 0
+        Write-SyncResultFile -Path $syncResultPath -Status $syncResultStatus -Message $syncResultMessage -SnapshotUri '' -FileCount $null -CompanyName ''
+        exit 4
     }
 
     try {
@@ -4230,6 +4581,13 @@ if ($isSyncMode) {
         if (Test-PathIsWithin -Path $statePathForCheck -ParentPath $sourcePathForCheck) {
             throw "StatePath must be outside the backup source folder: $script:StatePath"
         }
+        if ($syncResultPath) {
+            $resultPathForCheck = Resolve-ComparablePath -Path $syncResultPath
+            if (Test-PathIsWithin -Path $resultPathForCheck -ParentPath $sourcePathForCheck) {
+                $syncResultPathValid = $false
+                throw "ResultPath must be outside the backup source folder: $syncResultPath"
+            }
+        }
         $pathsValidated = $true
 
         if (-not (Test-Path -LiteralPath $SourcePath -PathType Container)) {
@@ -4249,46 +4607,41 @@ if ($isSyncMode) {
             throw "Could not determine a company name from -CompanyName or the backup folder name: $SourcePath. Use letters or digits in the folder name, or pass -CompanyName."
         }
         $script:CloudCompanySegment = $companySegment
+        $syncResultCompany = $companySegment
 
-        $credentialPath = [string]$ServiceAccountJson
-        if (-not $credentialPath -or -not $credentialPath.Trim()) {
-            $credentialPath = [string]$env:GOOGLE_APPLICATION_CREDENTIALS
-        }
-        if ($credentialPath -and $credentialPath.Trim()) {
-            $credentialPath = Get-FullPath -Path $credentialPath.Trim()
-            if (-not (Test-Path -LiteralPath $credentialPath -PathType Leaf)) {
-                throw "Google Cloud credentials file was not found: $credentialPath"
+        if (-not $DryRun) {
+            $credentialPath = [string]$ServiceAccountJson
+            if (-not $credentialPath -or -not $credentialPath.Trim()) {
+                $credentialPath = [string]$env:GOOGLE_APPLICATION_CREDENTIALS
             }
-            $script:Credential = Read-GoogleCredential -Path $credentialPath
-        }
-        else {
-            $adcPath = Get-GcloudAdcPath
-            if ($adcPath) {
-                $script:Credential = Read-GoogleCredential -Path $adcPath
+            if ($credentialPath -and $credentialPath.Trim()) {
+                $credentialPath = Get-FullPath -Path $credentialPath.Trim()
+                if (-not (Test-Path -LiteralPath $credentialPath -PathType Leaf)) {
+                    throw "Google Cloud credentials file was not found: $credentialPath"
+                }
+                $script:Credential = Read-GoogleCredential -Path $credentialPath
             }
             else {
-                $metadataAvailable = $false
-                try {
-                    $null = Get-MetadataServerToken -TimeoutSec 3
-                    $metadataAvailable = $true
+                $adcPath = Get-GcloudAdcPath
+                if ($adcPath) {
+                    $script:Credential = Read-GoogleCredential -Path $adcPath
                 }
-                catch {
-                    $metadataAvailable = $false
-                }
-                if (-not $metadataAvailable) {
-                    throw "No Google Cloud credentials were found. Pass -ServiceAccountJson, set GOOGLE_APPLICATION_CREDENTIALS, run 'gcloud auth application-default login' for Application Default Credentials, or run on a Compute Engine instance with a service account."
-                }
-                $script:Credential = [pscustomobject]@{
-                    Kind      = 'MetadataServer'
-                    TokenUri  = (Get-MetadataServerTokenUri)
-                    ProjectId = ''
-                    Source    = 'Compute metadata server'
+                else {
+                    if (-not (Test-MetadataServerAvailable)) {
+                        throw "No Google Cloud credentials were found. Pass -ServiceAccountJson, set GOOGLE_APPLICATION_CREDENTIALS, run 'gcloud auth application-default login' for Application Default Credentials, or run on a Compute Engine instance with a service account."
+                    }
+                    $script:Credential = [pscustomobject]@{
+                        Kind      = 'MetadataServer'
+                        TokenUri  = (Get-MetadataServerTokenUri)
+                        ProjectId = ''
+                        Source    = 'Compute metadata server'
+                    }
                 }
             }
-        }
 
-        if (-not $NoCloudLogging) {
-            $script:CloudLoggingProjectId = Resolve-GcpProjectId -Configured $GcpProjectId
+            if (-not $NoCloudLogging) {
+                $script:CloudLoggingProjectId = Resolve-GcpProjectId -Configured $GcpProjectId
+            }
         }
 
         $BucketUri = $BucketUri.TrimEnd('/')
@@ -4312,10 +4665,11 @@ if ($isSyncMode) {
             $companyPrefix = $companySegment
         }
 
-        $files = @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force | Sort-Object FullName)
+        $files = @(Get-BackupSourceFiles -SourcePath $SourcePath)
         if ($files.Count -eq 0) {
             throw "No files were found in the backup source folder: $SourcePath"
         }
+        $syncResultFileCount = $files.Count
 
         # Preserve the folder structure below the source path (for example
         # "FY 26-27") ahead of the daily/date/snapshot path instead of adding a
@@ -4374,15 +4728,44 @@ if ($isSyncMode) {
             }
         }
 
-        $cutoff = (Get-Date).AddMinutes(-$StableMinutes)
-        $recentFiles = @($files | Where-Object { $_.LastWriteTime -gt $cutoff })
-        if ($recentFiles.Count -gt 0) {
-            Write-Log ("Skipped: {0} file(s) changed within the last {1} minute(s); waiting for the backup to finish." -f $recentFiles.Count, $StableMinutes)
+        $fingerprint = Get-BackupFingerprint -Files $files -RootPath $SourcePath -Presorted
+
+        if ($DryRun) {
+            $dryRunNow = Get-Date
+            $dryRunSnapshotName = '{0}-{1}' -f $dryRunNow.ToString('yyyyMMdd-HHmmss'), $fingerprint.Substring(0, 12)
+            $dryRunSnapshotLeaf = 'daily/{0}/{1}' -f $dryRunNow.ToString('yyyy-MM-dd'), $dryRunSnapshotName
+            $dryRunUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}/{2}' -f $bucketName, $_, $dryRunSnapshotLeaf })
+            $dryRunUri = $dryRunUris[0]
+            $dryRunMessage = ("DRY-RUN: would upload {0} file(s) from '{1}' to '{2}' and write _SUCCESS.json." -f $files.Count, $SourcePath, ($dryRunUris -join ', '))
+            Write-Log $dryRunMessage
+            Write-Log ("DRY-RUN: plan for company '{0}', {1} folder(s), {2} file(s)." -f $companySegment, $uploadFolders.Count, $files.Count)
+            foreach ($entry in $backupEntries) {
+                $dryObjectName = '{0}/{1}/{2}' -f $entry.FolderPath, $dryRunSnapshotLeaf, $entry.FileName
+                Write-Log ("DRY-RUN: upload '{0}' -> gs://{1}/{2}" -f $entry.File.FullName, $bucketName, $dryObjectName)
+            }
+            $syncResultStatus = 'dry_run'
+            $syncResultMessage = $dryRunMessage
+            $syncResultSnapshotUri = $dryRunUri
+            $syncResultFileCount = $files.Count
+            $syncResultCompany = $companySegment
             try { Complete-CloudLogging } catch { }
             exit 0
         }
 
-        $fingerprint = Get-BackupFingerprint -Files $files -RootPath $SourcePath -Presorted
+        $cutoff = (Get-Date).AddMinutes(-$StableMinutes)
+        $recentFiles = @($files | Where-Object { $_.LastWriteTime -gt $cutoff })
+        if ($recentFiles.Count -gt 0) {
+            $pendingMessage = ("Skipped: {0} file(s) changed within the last {1} minute(s); waiting for the backup to finish." -f $recentFiles.Count, $StableMinutes)
+            Write-Log $pendingMessage
+            $syncResultStatus = 'pending'
+            $syncResultMessage = $pendingMessage
+            $syncResultSnapshotUri = ''
+            $syncResultFileCount = $files.Count
+            $syncResultCompany = $companySegment
+            try { Complete-CloudLogging } catch { }
+            exit 2
+        }
+
         if (Test-Path -LiteralPath $script:StatePath -PathType Leaf) {
             $state = $null
             $stateReadError = $null
@@ -4413,9 +4796,18 @@ if ($isSyncMode) {
             }
             $stateMatchesDestination = ($stateDestination -and $stateUploadFoldersHash -and ($stateDestination -eq $destinationKey) -and ($stateUploadFoldersHash -eq $uploadFoldersHash))
             if ($null -ne $state -and $state.Fingerprint -eq $fingerprint -and [string]$state.CompanyName -eq $companySegment -and $stateHasNewLayout -and $stateMatchesDestination) {
-                Write-Log 'Skipped: this backup snapshot was already uploaded.'
+                $unchangedMessage = 'Skipped: this backup snapshot was already uploaded.'
+                Write-Log $unchangedMessage
+                $syncResultStatus = 'unchanged'
+                $syncResultMessage = $unchangedMessage
+                $syncResultSnapshotUri = ''
+                if ($state.PSObject.Properties['SnapshotUri'] -and $state.SnapshotUri) {
+                    $syncResultSnapshotUri = [string]$state.SnapshotUri
+                }
+                $syncResultFileCount = $files.Count
+                $syncResultCompany = $companySegment
                 try { Complete-CloudLogging } catch { }
-                exit 0
+                exit 3
             }
         }
 
@@ -4426,46 +4818,62 @@ if ($isSyncMode) {
         $snapshotLeaf = 'daily/{0}/{1}' -f $now.ToString('yyyy-MM-dd'), $snapshotName
         $dailyUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}/{2}' -f $bucketName, $_, $snapshotLeaf })
         $dailyUri = $dailyUris[0]
-
-        if ($DryRun) {
-            Write-Log ("DRY-RUN: would upload {0} file(s) from '{1}' to '{2}' and write _SUCCESS.json." -f $files.Count, $SourcePath, ($dailyUris -join ', '))
+        $snapshotPrefixes.Clear()
+        foreach ($folder in $uploadFolders) {
+            [void]$snapshotPrefixes.Add(('{0}/{1}' -f $folder, $snapshotLeaf))
         }
-        else {
-            Write-Log ("Uploading {0} file(s) from '{1}' to '{2}'." -f $files.Count, $SourcePath, ($dailyUris -join ', '))
 
-            foreach ($entry in $backupEntries) {
-                $objectName = '{0}/{1}/{2}' -f $entry.FolderPath, $snapshotLeaf, $entry.FileName
-                Send-GcsFile -Bucket $bucketName -ObjectName $objectName -FilePath $entry.File.FullName -Length ([long]$entry.File.Length)
-            }
+        Write-Log ("Uploading {0} file(s) from '{1}' to '{2}'." -f $files.Count, $SourcePath, ($dailyUris -join ', '))
+        $uploadStarted = $true
 
-            $filesAfterUpload = @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force)
+        foreach ($entry in $backupEntries) {
+            $objectName = '{0}/{1}/{2}' -f $entry.FolderPath, $snapshotLeaf, $entry.FileName
+            Send-GcsFile -Bucket $bucketName -ObjectName $objectName -FilePath $entry.File.FullName -Length ([long]$entry.File.Length)
+        }
+
+        $filesAfterUpload = @(Get-BackupSourceFiles -SourcePath $SourcePath)
+        $fingerprintAfterUpload = Get-BackupFingerprint -Files $filesAfterUpload -RootPath $SourcePath
+        $changeRetryCount = 0
+        while ($fingerprintAfterUpload -ne $fingerprint -and $changeRetryCount -lt 2) {
+            $changeRetryCount++
+            Start-Sleep -Seconds 3
+            $filesAfterUpload = @(Get-BackupSourceFiles -SourcePath $SourcePath)
             $fingerprintAfterUpload = Get-BackupFingerprint -Files $filesAfterUpload -RootPath $SourcePath
-            if ($fingerprintAfterUpload -ne $fingerprint) {
-                throw 'The source backup changed during upload. No completion marker was written; the next run will retry.'
-            }
+        }
+        if ($fingerprintAfterUpload -ne $fingerprint) {
+            throw 'The source backup changed during upload. No completion marker was written; the next run will retry.'
+        }
 
-            $markerPath = Join-Path ([System.IO.Path]::GetTempPath()) ("tally-backup-ready-{0}.json" -f [guid]::NewGuid().ToString('N'))
-            $marker = [ordered]@{
-                CompletedUtc = [DateTime]::UtcNow.ToString('o')
-                Fingerprint  = $fingerprint
-                FileCount    = $files.Count
-            } | ConvertTo-Json
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($markerPath, $marker, $utf8NoBom)
+        $markerPath = Join-Path ([System.IO.Path]::GetTempPath()) ("tally-backup-ready-{0}.json" -f [guid]::NewGuid().ToString('N'))
+        $marker = [ordered]@{
+            CompletedUtc = [DateTime]::UtcNow.ToString('o')
+            Fingerprint  = $fingerprint
+            FileCount    = $files.Count
+        } | ConvertTo-Json
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($markerPath, $marker, $utf8NoBom)
 
-            try {
-                $markerLength = [long](Get-Item -LiteralPath $markerPath).Length
-                foreach ($folder in $uploadFolders) {
-                    Send-GcsFile -Bucket $bucketName -ObjectName ("{0}/{1}/_SUCCESS.json" -f $folder, $snapshotLeaf) -FilePath $markerPath -Length $markerLength
-                }
+        try {
+            $markerLength = [long](Get-Item -LiteralPath $markerPath).Length
+            foreach ($folder in $uploadFolders) {
+                Send-GcsFile -Bucket $bucketName -ObjectName ("{0}/{1}/_SUCCESS.json" -f $folder, $snapshotLeaf) -FilePath $markerPath -Length $markerLength
             }
-            catch {
-                throw "Backup data uploaded, but the completion marker upload failed: $($_.Exception.Message)"
-            }
-            Remove-Item -LiteralPath $markerPath -Force
+            $uploadCompleted = $true
+        }
+        catch {
+            throw "Backup data uploaded, but the completion marker upload failed: $($_.Exception.Message)"
+        }
 
-            # Save state after a successful upload so a later failure does not
-            # trigger a re-upload on the next run.
+        try {
+            Remove-Item -LiteralPath $markerPath -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Log ("WARNING: Could not remove temporary marker file '{0}': {1}" -f $markerPath, $_.Exception.Message)
+        }
+
+        # Save state after a successful upload so a later failure does not
+        # trigger a re-upload on the next run. State failures are warnings only.
+        try {
             $stateDirectory = Split-Path -Parent $script:StatePath
             if ($stateDirectory -and -not (Test-Path -LiteralPath $stateDirectory)) {
                 New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
@@ -4490,13 +4898,56 @@ if ($isSyncMode) {
                 }
             }
         }
+        catch {
+            Write-Log ("WARNING: Could not save sync state '{0}': {1}" -f $script:StatePath, $_.Exception.Message)
+        }
 
-        Write-Log ("Sync completed: {0}" -f $dailyUri)
-        try { Complete-CloudLogging } catch { }
+        $completedMessage = ("Sync completed: {0}" -f $dailyUri)
+        Write-Log $completedMessage
+        $syncResultStatus = 'success'
+        $syncResultMessage = $completedMessage
+        $syncResultSnapshotUri = $dailyUri
+        $syncResultFileCount = $files.Count
+        $syncResultCompany = $companySegment
+        try {
+            Complete-CloudLogging
+        }
+        catch {
+            Write-Log ("WARNING: Cloud logging finalization failed: {0}" -f $_.Exception.Message)
+        }
         exit 0
     }
     catch {
         $message = $_.Exception.Message
+        $syncResultStatus = 'error'
+        $syncResultMessage = $message
+        $syncResultSnapshotUri = ''
+
+        # Best-effort cleanup of a partially uploaded snapshot.
+        if ($uploadStarted -and -not $uploadCompleted -and $bucketName -and $snapshotPrefixes.Count -gt 0) {
+            foreach ($prefix in $snapshotPrefixes) {
+                $cleanupSucceeded = $false
+                try {
+                    $cleanupSucceeded = Remove-GcsSnapshotObjects -Bucket $bucketName -SnapshotPrefix $prefix -JsonBase $script:GcsJsonBase
+                }
+                catch {
+                    $cleanupSucceeded = $false
+                }
+                if ($cleanupSucceeded) {
+                    Write-LocalLogWarning ("Cleaned up partial snapshot objects under '{0}' after failure." -f $prefix)
+                }
+                else {
+                    try {
+                        Send-GcsFailureMarker -Bucket $bucketName -SnapshotPrefix $prefix -ErrorMessage $message -ExpectedFileCount ([int]$files.Count)
+                        Write-LocalLogWarning ("Could not clean up partial snapshot '{0}'; wrote _FAILED.json marker." -f $prefix)
+                    }
+                    catch {
+                        Write-LocalLogWarning ("Could not clean up partial snapshot '{0}' or write _FAILED.json marker: {1}" -f $prefix, $_.Exception.Message)
+                    }
+                }
+            }
+        }
+
         $canLogFailure = $pathsValidated
         if (-not $canLogFailure) {
             # Validation failed before pathsValidated: still log the reason when
@@ -4538,7 +4989,13 @@ if ($isSyncMode) {
         }
         catch { }
         if ($markerPath -and (Test-Path -LiteralPath $markerPath)) {
-            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+            }
+            catch { }
+        }
+        if ($syncResultPath -and $syncResultPathValid) {
+            Write-SyncResultFile -Path $syncResultPath -Status $syncResultStatus -Message $syncResultMessage -SnapshotUri $syncResultSnapshotUri -FileCount $syncResultFileCount -CompanyName $syncResultCompany
         }
         if ($syncMutex) {
             try { $syncMutex.ReleaseMutex() } catch { }
@@ -4556,6 +5013,7 @@ elseif ($isTrayMode) {
     if ($ConfigPath) {
         $script:ConfigPath = Get-FullPath -Path $ConfigPath
     }
+    $script:ResultPath = Join-Path $script:AppDir 'sync-tally-backups.result.json'
 
     if ($env:OS -eq 'Windows_NT' -and [System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
         $defaultConfigPath = Join-Path $script:AppDir 'sync-tally-backups.config.json'
@@ -4580,6 +5038,7 @@ elseif ($isTrayMode) {
     $script:Paused = $false
     $script:SyncProcess = $null
     $script:LogOffset = [long]0
+    $script:SyncLaunchUtc = $null
     $script:LastRunAt = $null
     $script:LastResultKind = 'idle'
     $script:LastResultDetail = ''
@@ -4799,6 +5258,17 @@ else {
                 }
                 $installedScriptPath = Join-Path $installDir 'Tally-Backup.ps1'
                 Copy-Item -LiteralPath $script:ScriptPath -Destination $installedScriptPath -Force
+                $installedResultPath = Join-Path $installDir 'sync-tally-backups.result.json'
+                try {
+                    if (Test-Path -LiteralPath $installedResultPath -PathType Leaf) {
+                        Remove-Item -LiteralPath $installedResultPath -Force -ErrorAction Stop
+                    }
+                }
+                catch {
+                    $warningMessage = 'Could not remove stale sync result: ' + $_.Exception.Message
+                    Write-Warning $warningMessage
+                    Write-LauncherLog -LogPath (Join-Path $installDir 'sync-tally-backups.log') -Message ('WARN: ' + $warningMessage)
+                }
 
                 $sourceAssets = Join-Path $sourceDir 'assets'
                 $targetAssets = Join-Path $installDir 'assets'
