@@ -78,9 +78,12 @@ Requires Python 3.9+ and Pillow (built and tested with Pillow 11.3). The script:
 
 The output is deterministic: there is no randomness, timestamp or network
 access, and re-running produces the same binary assets. Preview typography uses
-the first available system font from a platform fallback list (Avenir Next on
-macOS, Segoe UI on Windows, DejaVu Sans on Linux), so the documentation sheet's
-text rasterisation can vary slightly by machine while the icons do not.
+the bundled Nexa Text Pro variable font (`assets/fonts/NexaTextPro-VF.ttf`) at
+weights 700 (bold), 600 (semibold), 500 (medium) and 400 (regular). Only if that
+font is missing or cannot be loaded does it fall back to the first available
+system font from a platform list (Avenir Next on macOS, Segoe UI on Windows,
+DejaVu Sans on Linux), which can vary the documentation sheet's text
+rasterisation slightly by machine while the icons do not change.
 
 The `.ps1` application scripts are intentionally untouched by this generator;
 they can reference the generated icon paths directly.

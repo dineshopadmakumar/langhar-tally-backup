@@ -129,6 +129,10 @@ $script:AssetDir = Join-Path $script:AppDir 'assets'
 $script:TrayAssetDir = Join-Path $script:AssetDir 'tray'
 $script:AppIconPath = Join-Path $script:AssetDir 'tally-backup.ico'
 $script:BrandMarkPath = Join-Path $script:AssetDir 'brand-mark.png'
+$script:BrandFontRegularPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Regular.ttf'
+$script:BrandFontBoldPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Bold.ttf'
+$script:BrandFontCollection = $null
+$script:BrandFontFamily = $null
 
 if (-not $LogPath) {
     $LogPath = Join-Path $script:AppDir 'sync-tally-backups.log'
@@ -1774,6 +1778,99 @@ function Add-SettingsRow {
     }
 }
 
+function Initialize-BrandFontCollection {
+    if ($script:BrandFontFamily -and $script:BrandFontCollection) {
+        return
+    }
+    $collection = $null
+    try {
+        $regularPath = [string]$script:BrandFontRegularPath
+        $boldPath = [string]$script:BrandFontBoldPath
+        if (-not $regularPath -or -not $boldPath) {
+            return
+        }
+        if (-not (Test-Path -LiteralPath $regularPath -PathType Leaf)) {
+            return
+        }
+        if (-not (Test-Path -LiteralPath $boldPath -PathType Leaf)) {
+            return
+        }
+        $collection = New-Object System.Drawing.Text.PrivateFontCollection
+        $collection.AddFontFile($regularPath)
+        $collection.AddFontFile($boldPath)
+        $family = $null
+        $families = @($collection.Families)
+        foreach ($candidate in $families) {
+            if ($candidate -and $candidate.Name -eq 'Nexa Text Pro') {
+                $family = $candidate
+                break
+            }
+        }
+        if (-not $family) {
+            foreach ($candidate in $families) {
+                if ($candidate) {
+                    $family = $candidate
+                    break
+                }
+            }
+        }
+        if (-not $family) {
+            return
+        }
+        # Keep both the collection and family alive for the app lifetime so the
+        # private fonts remain usable; they are not disposed here.
+        $script:BrandFontCollection = $collection
+        $script:BrandFontFamily = $family
+        $collection = $null
+    }
+    catch {
+        $script:BrandFontCollection = $null
+        $script:BrandFontFamily = $null
+    }
+    finally {
+        if ($collection) {
+            try { $collection.Dispose() } catch { }
+        }
+    }
+}
+
+function New-BrandFont {
+    param(
+        [Parameter(Mandatory = $true)][single]$Size,
+        [System.Drawing.FontStyle]$Style = [System.Drawing.FontStyle]::Regular
+    )
+
+    $effectiveStyle = [System.Drawing.FontStyle]::Regular
+    if ((([int]$Style -band [int][System.Drawing.FontStyle]::Bold) -ne 0)) {
+        $effectiveStyle = [System.Drawing.FontStyle]::Bold
+    }
+
+    Initialize-BrandFontCollection
+    if ($script:BrandFontFamily) {
+        try {
+            if ($script:BrandFontFamily.IsStyleAvailable($effectiveStyle)) {
+                return [System.Drawing.Font]::new($script:BrandFontFamily, $Size, $effectiveStyle)
+            }
+        }
+        catch { }
+        if ($effectiveStyle -ne [System.Drawing.FontStyle]::Bold) {
+            try {
+                if ($script:BrandFontFamily.IsStyleAvailable([System.Drawing.FontStyle]::Regular)) {
+                    return [System.Drawing.Font]::new($script:BrandFontFamily, $Size, [System.Drawing.FontStyle]::Regular)
+                }
+                return [System.Drawing.Font]::new($script:BrandFontFamily, $Size)
+            }
+            catch { }
+        }
+    }
+    try {
+        return [System.Drawing.Font]::new('Segoe UI', $Size, $effectiveStyle)
+    }
+    catch {
+        return [System.Drawing.Font]::new('Segoe UI', $Size)
+    }
+}
+
 function New-SettingsTextBox {
     param(
         [Parameter(Mandatory = $true)][hashtable]$Palette,
@@ -2099,15 +2196,15 @@ function Show-SettingsDialog {
             catch { }
         })
 
-        $formFont = [System.Drawing.Font]::new('Segoe UI', [single]9)
-        $headerTitleFont = [System.Drawing.Font]::new('Segoe UI', [single]17, [System.Drawing.FontStyle]::Bold)
-        $headerSubtitleFont = [System.Drawing.Font]::new('Segoe UI', [single]9.5, [System.Drawing.FontStyle]::Regular)
-        $badgeFont = [System.Drawing.Font]::new('Segoe UI', [single]7.5, [System.Drawing.FontStyle]::Bold)
-        $sectionFont = [System.Drawing.Font]::new('Segoe UI', [single]11, [System.Drawing.FontStyle]::Bold)
-        $hintFont = [System.Drawing.Font]::new('Segoe UI', [single]8.5, [System.Drawing.FontStyle]::Regular)
-        $inputFont = [System.Drawing.Font]::new('Segoe UI', [single]9.5, [System.Drawing.FontStyle]::Regular)
-        $calloutFont = [System.Drawing.Font]::new('Segoe UI', [single]9, [System.Drawing.FontStyle]::Bold)
-        $primaryButtonFont = [System.Drawing.Font]::new('Segoe UI', [single]9.5, [System.Drawing.FontStyle]::Bold)
+        $formFont = New-BrandFont -Size ([single]9)
+        $headerTitleFont = New-BrandFont -Size ([single]17) -Style ([System.Drawing.FontStyle]::Bold)
+        $headerSubtitleFont = New-BrandFont -Size ([single]9.5) -Style ([System.Drawing.FontStyle]::Regular)
+        $badgeFont = New-BrandFont -Size ([single]7.5) -Style ([System.Drawing.FontStyle]::Bold)
+        $sectionFont = New-BrandFont -Size ([single]11) -Style ([System.Drawing.FontStyle]::Bold)
+        $hintFont = New-BrandFont -Size ([single]8.5) -Style ([System.Drawing.FontStyle]::Regular)
+        $inputFont = New-BrandFont -Size ([single]9.5) -Style ([System.Drawing.FontStyle]::Regular)
+        $calloutFont = New-BrandFont -Size ([single]9) -Style ([System.Drawing.FontStyle]::Bold)
+        $primaryButtonFont = New-BrandFont -Size ([single]9.5) -Style ([System.Drawing.FontStyle]::Bold)
         foreach ($font in @($formFont, $headerTitleFont, $headerSubtitleFont, $badgeFont, $sectionFont, $hintFont, $inputFont, $calloutFont, $primaryButtonFont)) {
             [void]$ownedFonts.Add($font)
         }
@@ -3671,6 +3768,7 @@ elseif ($isTrayMode) {
         [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
     }
     catch { }
+    Initialize-BrandFontCollection
 
     $script:Config = $null
     $script:Paused = $false
@@ -3737,8 +3835,8 @@ elseif ($isTrayMode) {
         }
 
         $script:Menu = New-Object System.Windows.Forms.ContextMenuStrip
-        $script:MenuFont = [System.Drawing.Font]::new('Segoe UI', [single]9.5)
-        $script:MenuStatusFont = [System.Drawing.Font]::new('Segoe UI', [single]9.5, [System.Drawing.FontStyle]::Bold)
+        $script:MenuFont = New-BrandFont -Size ([single]9.5)
+        $script:MenuStatusFont = New-BrandFont -Size ([single]9.5) -Style ([System.Drawing.FontStyle]::Bold)
         $script:Menu.Font = $script:MenuFont
         $script:Menu.ShowImageMargin = $false
 

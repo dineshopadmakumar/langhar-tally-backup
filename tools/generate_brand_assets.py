@@ -491,6 +491,15 @@ def write_ico(path: Path, images: Sequence[Image.Image], sizes: Sequence[int]) -
 # Preview sheet typography and helpers
 # ---------------------------------------------------------------------------
 
+# Bundled variable font used for all preview typography when available.
+BUNDLED_FONT_PATH = ASSETS_DIR / "fonts" / "NexaTextPro-VF.ttf"
+_FONT_WEIGHTS: Dict[str, int] = {
+    "bold": 700,
+    "semibold": 600,
+    "medium": 500,
+    "regular": 400,
+}
+
 _FONT_CANDIDATES: Dict[str, Sequence[Tuple[str, int]]] = {
     "bold": (
         ("/System/Library/Fonts/Avenir Next.ttc", 0),
@@ -523,13 +532,28 @@ _FONT_CANDIDATES: Dict[str, Sequence[Tuple[str, int]]] = {
 }
 
 
+def _load_font(path: str, index: int, size: int, weight: Optional[int] = None):
+    fnt = ImageFont.truetype(path, size, index=index)
+    if weight is not None:
+        fnt.set_variation_by_axes([weight])
+    return fnt
+
+
 @lru_cache(maxsize=None)
-def _resolve_font(role: str) -> Optional[Tuple[str, int]]:
-    for path, index in _FONT_CANDIDATES.get(role, _FONT_CANDIDATES["regular"]):
+def _resolve_font(role: str) -> Optional[Tuple[str, int, Optional[int]]]:
+    candidates: List[Tuple[str, int, Optional[int]]] = []
+    weight = _FONT_WEIGHTS.get(role)
+    if weight is not None and BUNDLED_FONT_PATH.is_file():
+        candidates.append((str(BUNDLED_FONT_PATH), 0, weight))
+    candidates.extend(
+        (path, index, None)
+        for path, index in _FONT_CANDIDATES.get(role, _FONT_CANDIDATES["regular"])
+    )
+    for path, index, candidate_weight in candidates:
         try:
-            ImageFont.truetype(path, 24, index=index)
-            return (path, index)
-        except (OSError, ValueError):
+            _load_font(path, index, 24, candidate_weight)
+            return (path, index, candidate_weight)
+        except (AttributeError, OSError, ValueError):
             continue
     return None
 
@@ -538,7 +562,10 @@ def _resolve_font(role: str) -> Optional[Tuple[str, int]]:
 def font(role: str, size: int):
     resolved = _resolve_font(role)
     if resolved is not None:
-        return ImageFont.truetype(resolved[0], size, index=resolved[1])
+        try:
+            return _load_font(resolved[0], resolved[1], size, resolved[2])
+        except (AttributeError, OSError, ValueError):
+            pass
     try:  # Pillow 10.1+ ships a scalable fallback font.
         return ImageFont.load_default(size=size)
     except TypeError:  # pragma: no cover - very old Pillow
@@ -1023,9 +1050,12 @@ Requires Python 3.9+ and Pillow (built and tested with Pillow 11.3). The script:
 
 The output is deterministic: there is no randomness, timestamp or network
 access, and re-running produces the same binary assets. Preview typography uses
-the first available system font from a platform fallback list (Avenir Next on
-macOS, Segoe UI on Windows, DejaVu Sans on Linux), so the documentation sheet's
-text rasterisation can vary slightly by machine while the icons do not.
+the bundled Nexa Text Pro variable font (`assets/fonts/NexaTextPro-VF.ttf`) at
+weights 700 (bold), 600 (semibold), 500 (medium) and 400 (regular). Only if that
+font is missing or cannot be loaded does it fall back to the first available
+system font from a platform list (Avenir Next on macOS, Segoe UI on Windows,
+DejaVu Sans on Linux), which can vary the documentation sheet's text
+rasterisation slightly by machine while the icons do not change.
 
 The `.ps1` application scripts are intentionally untouched by this generator;
 they can reference the generated icon paths directly.
