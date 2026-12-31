@@ -90,7 +90,6 @@ whose content already exists, and uploads changed content under a versioned name
 (e.g. TDBK1800_100000-3f3bdce45566.001) so existing objects are never replaced.
 No timestamped snapshot folders or completion markers are created. If an upload fails
 partway through, objects already written stay in place and are reused on the next run.
-Old timestamped snapshot folders under daily/ from earlier versions are not touched.
 Once every 24 hours an unchanged snapshot is re-verified against a bucket listing, so
 objects removed outside the app are uploaded again.
 
@@ -129,6 +128,12 @@ Cloud logging
   worker capped at 20 seconds total (10s per Logging batch). A slow logging
   endpoint does not delay the result or tray feedback. Dry-run runs also report a
   sync_dry_run entry unless -NoCloudLogging is set.
+
+Source layout
+  This installed script is generated from the numbered sources in src\ by
+  tools\build.py. Edit the files under src\ and rebuild (python3 tools/build.py);
+  python3 tools/build.py --check verifies that Tally-Backup.ps1 matches them.
+  Do not edit Tally-Backup.ps1 directly.
 #>
 
 [CmdletBinding(PositionalBinding = $false)]
@@ -272,6 +277,7 @@ if ($isSyncMode -and $isTrayMode) {
     catch { }
     exit 1
 }
+# ===== src/10-core.ps1 =====
 
 function ConvertTo-QuotedArgument {
     param([AllowEmptyString()][string]$Value)
@@ -362,160 +368,6 @@ function Write-LauncherLog {
         [System.IO.File]::AppendAllText($LogPath, ('{0} {1}{2}' -f $timestamp, $Message, [System.Environment]::NewLine), $utf8NoBom)
     }
     catch { }
-}
-
-function Write-SyncResultFile {
-    param(
-        [AllowEmptyString()][string]$Path = '',
-        [Parameter(Mandatory = $true)][string]$Status,
-        [AllowEmptyString()][string]$Message = '',
-        [AllowEmptyString()][string]$SnapshotUri = '',
-        $FileCount = $null,
-        [AllowEmptyString()][string]$CompanyName = ''
-    )
-
-    if (-not $Path -or -not $Path.Trim()) {
-        return
-    }
-    try {
-        $targetPath = $Path.Trim()
-        $directory = Split-Path -Parent $targetPath
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
-        $fileCountValue = $null
-        if ($null -ne $FileCount) {
-            $fileCountValue = [int]$FileCount
-        }
-        $payload = [ordered]@{
-            Status      = $Status
-            Message     = [string]$Message
-            SnapshotUri = [string]$SnapshotUri
-            FileCount   = $fileCountValue
-            CompanyName = [string]$CompanyName
-            TimestampUtc = [DateTime]::UtcNow.ToString('o')
-        } | ConvertTo-Json -Depth 4
-        $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
-        try {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($tempPath, $payload, $utf8NoBom)
-            Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
-        }
-        finally {
-            if (Test-Path -LiteralPath $tempPath) {
-                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
-    catch { }
-}
-
-function Get-CredentialSharedReaders {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    # Returns the accounts that can read the credential file besides the current
-    # user, NT AUTHORITY\SYSTEM and BUILTIN\Administrators. Returns nothing when
-    # the permissions cannot be read (for example a non-NTFS volume).
-    try {
-        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-    }
-    catch {
-        return @()
-    }
-    if ($null -eq $acl) {
-        return @()
-    }
-
-    $allowedSids = New-Object 'System.Collections.Generic.HashSet[string]'
-    try {
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-        if ($currentUser -and $currentUser.User) {
-            [void]$allowedSids.Add($currentUser.User.Value)
-        }
-    }
-    catch { }
-    [void]$allowedSids.Add('S-1-5-18')      # NT AUTHORITY\SYSTEM
-    [void]$allowedSids.Add('S-1-5-32-544')  # BUILTIN\Administrators
-
-    $sharedReaders = New-Object 'System.Collections.Generic.List[string]'
-    $seenSids = New-Object 'System.Collections.Generic.HashSet[string]'
-    $readDataMask = [int][System.Security.AccessControl.FileSystemRights]::ReadData
-    foreach ($rule in @($acl.Access)) {
-        if ($null -eq $rule) {
-            continue
-        }
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
-            continue
-        }
-        if (([int]$rule.FileSystemRights -band $readDataMask) -eq 0) {
-            continue
-        }
-        $sid = ''
-        $displayName = ''
-        try {
-            $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-            $displayName = [string]$rule.IdentityReference.Value
-        }
-        catch {
-            $sid = [string]$rule.IdentityReference.Value
-            $displayName = $sid
-        }
-        if ($allowedSids.Contains($sid)) {
-            continue
-        }
-        if ($seenSids.Add($sid)) {
-            $sharedReaders.Add($displayName)
-        }
-    }
-    return @($sharedReaders.ToArray())
-}
-
-function Write-CredentialFilePermissionWarning {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    try {
-        $sharedReaders = @(Get-CredentialSharedReaders -Path $Path)
-        if ($sharedReaders.Count -eq 0) {
-            return
-        }
-        Write-LocalLogWarning ("Google Cloud credentials file '{0}' can be read by other accounts: {1}. Restrict its permissions to the current user and Administrators." -f $Path, ($sharedReaders -join ', '))
-    }
-    catch { }
-}
-
-function Initialize-SyncCredential {
-    param([AllowEmptyString()][string]$ServiceAccountJson = '')
-
-    $credentialPath = [string]$ServiceAccountJson
-    if (-not $credentialPath -or -not $credentialPath.Trim()) {
-        $credentialPath = [string]$env:GOOGLE_APPLICATION_CREDENTIALS
-    }
-    if ($credentialPath -and $credentialPath.Trim()) {
-        $credentialPath = Get-FullPath -Path $credentialPath.Trim()
-        if (-not (Test-Path -LiteralPath $credentialPath -PathType Leaf)) {
-            throw "Google Cloud credentials file was not found: $credentialPath"
-        }
-        $script:ResolvedCredentialPath = $credentialPath
-        Write-CredentialFilePermissionWarning -Path $credentialPath
-        $script:Credential = Read-GoogleCredential -Path $credentialPath
-        return
-    }
-    $adcPath = Get-GcloudAdcPath
-    if ($adcPath) {
-        $script:ResolvedCredentialPath = $adcPath
-        Write-CredentialFilePermissionWarning -Path $adcPath
-        $script:Credential = Read-GoogleCredential -Path $adcPath
-        return
-    }
-    if (-not (Test-MetadataServerAvailable -Synchronous)) {
-        throw "No Google Cloud credentials were found. Pass -ServiceAccountJson, set GOOGLE_APPLICATION_CREDENTIALS, run 'gcloud auth application-default login' for Application Default Credentials, or run on a Compute Engine instance with a service account."
-    }
-    $script:Credential = [pscustomobject]@{
-        Kind      = 'MetadataServer'
-        TokenUri  = (Get-MetadataServerTokenUri)
-        ProjectId = ''
-        Source    = 'Compute metadata server'
-    }
 }
 
 function Get-DefaultConfig {
@@ -1002,43 +854,6 @@ function Test-PathIsWithin {
     return $candidate.StartsWith($parent + [System.IO.Path]::DirectorySeparatorChar, $comparison)
 }
 
-function Get-GcloudAdcPath {
-    $cloudsdkConfig = [string]$env:CLOUDSDK_CONFIG
-    if ($cloudsdkConfig -and $cloudsdkConfig.Trim()) {
-        $configuredPath = Join-Path $cloudsdkConfig.Trim() 'application_default_credentials.json'
-        if (Test-Path -LiteralPath $configuredPath -PathType Leaf) {
-            return $configuredPath
-        }
-        return ''
-    }
-
-    $appData = [string]$env:APPDATA
-    if ($appData -and $appData.Trim()) {
-        $roamingPath = Join-Path (Join-Path $appData.Trim() 'gcloud') 'application_default_credentials.json'
-        if (Test-Path -LiteralPath $roamingPath -PathType Leaf) {
-            return $roamingPath
-        }
-    }
-
-    $configRoot = [string]$env:XDG_CONFIG_HOME
-    if (-not $configRoot -or -not $configRoot.Trim()) {
-        $homeDir = [string]$env:USERPROFILE
-        if (-not $homeDir -or -not $homeDir.Trim()) {
-            $homeDir = [string]$env:HOME
-        }
-        if ($homeDir -and $homeDir.Trim()) {
-            $configRoot = Join-Path $homeDir.Trim() '.config'
-        }
-    }
-    if ($configRoot -and $configRoot.Trim()) {
-        $unixPath = Join-Path (Join-Path $configRoot.Trim() 'gcloud') 'application_default_credentials.json'
-        if (Test-Path -LiteralPath $unixPath -PathType Leaf) {
-            return $unixPath
-        }
-    }
-    return ''
-}
-
 function Register-TaskCleanup {
     param(
         [Parameter(Mandatory = $true)]$Task,
@@ -1083,6 +898,433 @@ namespace TallyBackup {
     catch {
         return $false
     }
+}
+
+function Initialize-LogFile {
+    $logDirectory = Split-Path -Parent $script:LogPath
+    if ($logDirectory -and -not (Test-Path -LiteralPath $logDirectory)) {
+        New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+    }
+
+    if ($script:LogMaxBytes -le 0 -or -not (Test-Path -LiteralPath $script:LogPath -PathType Leaf)) {
+        return
+    }
+    $logFile = Get-Item -LiteralPath $script:LogPath
+    if ($logFile.Length -lt $script:LogMaxBytes) {
+        return
+    }
+
+    $rotatedPath = $script:LogPath + '.old'
+    if (Test-Path -LiteralPath $rotatedPath -PathType Leaf) {
+        Remove-Item -LiteralPath $rotatedPath -Force
+    }
+    [System.IO.File]::Move($script:LogPath, $rotatedPath)
+}
+
+function Add-LocalLogLine {
+    param([Parameter(Mandatory = $true)][string]$Line)
+
+    if ($script:LogInitializedPath -ne $script:LogPath) {
+        try {
+            Initialize-LogFile
+            $script:LogInitializedPath = $script:LogPath
+        }
+        catch { }
+    }
+
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Line + [System.Environment]::NewLine)
+
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $stream = $null
+        try {
+            $stream = [System.IO.FileStream]::new($script:LogPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+            return
+        }
+        catch {
+            if ($attempt -eq 3) {
+                return
+            }
+        }
+        finally {
+            if ($stream) {
+                $stream.Dispose()
+            }
+        }
+        Start-Sleep -Milliseconds (50 * $attempt)
+    }
+}
+
+function Write-LocalLogWarning {
+    param([Parameter(Mandatory = $true)][string]$Message)
+
+    try {
+        $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
+        Add-LocalLogLine -Line ('{0} WARN: {1}' -f $timestamp, $Message)
+    }
+    catch { }
+    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+        try {
+            Add-CloudLogBufferEntry -Message $Message -Severity 'WARNING' -Event '' -Fields $null
+        }
+        catch { }
+    }
+}
+
+function Write-Log {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [AllowEmptyString()][string]$Event = '',
+        [AllowEmptyString()][string]$Severity = '',
+        $Fields = $null
+    )
+
+    $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
+    Add-LocalLogLine -Line ('{0} {1}' -f $timestamp, $Message)
+
+    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+        try {
+            Add-CloudLogBufferEntry -Message $Message -Severity $Severity -Event $Event -Fields $Fields
+        }
+        catch { }
+    }
+}
+
+function Test-IsVolatileFilePath {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path)
+
+    if (-not $Path) {
+        return $false
+    }
+    $leaf = [System.IO.Path]::GetFileName($Path)
+    if (-not $leaf) {
+        return $false
+    }
+    $lowerLeaf = $leaf.ToLowerInvariant()
+    if ($lowerLeaf -eq '.ds_store' -or $lowerLeaf -eq 'thumbs.db') {
+        return $true
+    }
+    if ($leaf.StartsWith('~$', [System.StringComparison]::Ordinal)) {
+        return $true
+    }
+    if ($lowerLeaf.EndsWith('.tmp') -or $lowerLeaf.EndsWith('.temp') -or $lowerLeaf.EndsWith('.lck') -or $lowerLeaf.EndsWith('.lock') -or $lowerLeaf.EndsWith('.crdownload') -or $lowerLeaf.EndsWith('.part')) {
+        return $true
+    }
+    return $false
+}
+
+function Get-BackupSourceFiles {
+    param([Parameter(Mandatory = $true)][string]$SourcePath)
+
+    $results = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    $root = $SourcePath
+    try {
+        $root = (Resolve-Path -LiteralPath $SourcePath).Path
+    }
+    catch {
+        throw ("Failed to resolve backup source path '{0}': {1}" -f $SourcePath, $_.Exception.Message)
+    }
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $filePaths = @()
+        try {
+            $filePaths = @([System.IO.Directory]::EnumerateFiles($current))
+        }
+        catch {
+            throw ("Failed to enumerate files in backup folder '{0}': {1}" -f $current, $_.Exception.Message)
+        }
+        foreach ($filePath in $filePaths) {
+            # Inlined Test-IsVolatileFilePath: this runs once per file and a
+            # PowerShell function call per file is measurable on large folders.
+            $leaf = [System.IO.Path]::GetFileName($filePath)
+            if ($leaf) {
+                $lowerLeaf = $leaf.ToLowerInvariant()
+                if ($lowerLeaf -eq '.ds_store' -or $lowerLeaf -eq 'thumbs.db' -or
+                    $leaf.StartsWith('~$', [System.StringComparison]::Ordinal) -or
+                    $lowerLeaf.EndsWith('.tmp') -or $lowerLeaf.EndsWith('.temp') -or
+                    $lowerLeaf.EndsWith('.lck') -or $lowerLeaf.EndsWith('.lock') -or
+                    $lowerLeaf.EndsWith('.crdownload') -or $lowerLeaf.EndsWith('.part')) {
+                    continue
+                }
+            }
+            try {
+                $fileInfo = [System.IO.FileInfo]::new($filePath)
+                $null = $fileInfo.Length
+                # Skip symlinked files too, not just reparse-point directories.
+                if (($fileInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    continue
+                }
+            }
+            catch {
+                throw ("Failed to inspect backup file '{0}': {1}" -f $filePath, $_.Exception.Message)
+            }
+            [void]$results.Add($fileInfo)
+        }
+        $dirPaths = @()
+        try {
+            $dirPaths = @([System.IO.Directory]::EnumerateDirectories($current))
+        }
+        catch {
+            throw ("Failed to enumerate folders in backup folder '{0}': {1}" -f $current, $_.Exception.Message)
+        }
+        foreach ($dirPath in $dirPaths) {
+            $attributes = $null
+            try {
+                $attributes = [System.IO.File]::GetAttributes($dirPath)
+            }
+            catch {
+                throw ("Failed to inspect backup folder '{0}': {1}" -f $dirPath, $_.Exception.Message)
+            }
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
+            }
+            $stack.Push($dirPath)
+        }
+    }
+    $count = $results.Count
+    if ($count -eq 0) {
+        return @()
+    }
+    # Sort with a .NET comparer instead of the Sort-Object pipeline: same
+    # case-insensitive culture ordering, far less overhead on big folders.
+    $sortedFiles = New-Object System.IO.FileInfo[] $count
+    $sortKeys = New-Object string[] $count
+    for ($index = 0; $index -lt $count; $index++) {
+        $sortedFiles[$index] = $results[$index]
+        $sortKeys[$index] = $results[$index].FullName
+    }
+    [System.Array]::Sort($sortKeys, $sortedFiles, [System.Collections.IComparer][System.StringComparer]::CurrentCultureIgnoreCase)
+    return $sortedFiles
+}
+
+function Get-BackupFingerprint {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.IO.FileInfo[]]$Files,
+        [Parameter(Mandatory = $true)][string]$RootPath
+    )
+
+    $root = $RootPath.TrimEnd([char[]]@('\', '/'))
+    $manifest = New-Object System.Text.StringBuilder
+    $orderedFiles = @()
+    if ($null -ne $Files) {
+        $orderedFiles = @($Files)
+    }
+    foreach ($file in $orderedFiles) {
+        $relativePath = $file.FullName.Substring($root.Length).TrimStart([char[]]@('\', '/'))
+        [void]$manifest.AppendLine(
+            ('{0}|{1}|{2}' -f $relativePath, $file.Length, $file.LastWriteTimeUtc.Ticks)
+        )
+    }
+
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($manifest.ToString())
+        $hash = $sha256.ComputeHash($bytes)
+        return ([BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha256.Dispose()
+    }
+}
+
+function Get-FileLength {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            return [long](Get-Item -LiteralPath $Path).Length
+        }
+        catch {
+            return [long]0
+        }
+    }
+    return [long]0
+}
+
+function Get-NewLogLines {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][long]$Offset
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return @()
+    }
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($Offset -gt $stream.Length) {
+            $Offset = 0
+        }
+        [void]$stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+        $reader = [System.IO.StreamReader]::new($stream)
+        $text = $reader.ReadToEnd()
+        if (-not $text) {
+            return @()
+        }
+        return @($text -split "\r?\n" | Where-Object { $_.Trim() })
+    }
+    catch {
+        return @()
+    }
+    finally {
+        if ($reader) {
+            $reader.Dispose()
+        }
+        elseif ($stream) {
+            $stream.Dispose()
+        }
+    }
+}
+# ===== src/20-auth-gcs.ps1 =====
+
+function Get-CredentialSharedReaders {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Returns the accounts that can read the credential file besides the current
+    # user, NT AUTHORITY\SYSTEM and BUILTIN\Administrators. Returns nothing when
+    # the permissions cannot be read (for example a non-NTFS volume).
+    try {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    }
+    catch {
+        return @()
+    }
+    if ($null -eq $acl) {
+        return @()
+    }
+
+    $allowedSids = New-Object 'System.Collections.Generic.HashSet[string]'
+    try {
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($currentUser -and $currentUser.User) {
+            [void]$allowedSids.Add($currentUser.User.Value)
+        }
+    }
+    catch { }
+    [void]$allowedSids.Add('S-1-5-18')      # NT AUTHORITY\SYSTEM
+    [void]$allowedSids.Add('S-1-5-32-544')  # BUILTIN\Administrators
+
+    $sharedReaders = New-Object 'System.Collections.Generic.List[string]'
+    $seenSids = New-Object 'System.Collections.Generic.HashSet[string]'
+    $readDataMask = [int][System.Security.AccessControl.FileSystemRights]::ReadData
+    foreach ($rule in @($acl.Access)) {
+        if ($null -eq $rule) {
+            continue
+        }
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        if (([int]$rule.FileSystemRights -band $readDataMask) -eq 0) {
+            continue
+        }
+        $sid = ''
+        $displayName = ''
+        try {
+            $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            $displayName = [string]$rule.IdentityReference.Value
+        }
+        catch {
+            $sid = [string]$rule.IdentityReference.Value
+            $displayName = $sid
+        }
+        if ($allowedSids.Contains($sid)) {
+            continue
+        }
+        if ($seenSids.Add($sid)) {
+            $sharedReaders.Add($displayName)
+        }
+    }
+    return @($sharedReaders.ToArray())
+}
+
+function Write-CredentialFilePermissionWarning {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        $sharedReaders = @(Get-CredentialSharedReaders -Path $Path)
+        if ($sharedReaders.Count -eq 0) {
+            return
+        }
+        Write-LocalLogWarning ("Google Cloud credentials file '{0}' can be read by other accounts: {1}. Restrict its permissions to the current user and Administrators." -f $Path, ($sharedReaders -join ', '))
+    }
+    catch { }
+}
+
+function Initialize-SyncCredential {
+    param([AllowEmptyString()][string]$ServiceAccountJson = '')
+
+    $credentialPath = [string]$ServiceAccountJson
+    if (-not $credentialPath -or -not $credentialPath.Trim()) {
+        $credentialPath = [string]$env:GOOGLE_APPLICATION_CREDENTIALS
+    }
+    if ($credentialPath -and $credentialPath.Trim()) {
+        $credentialPath = Get-FullPath -Path $credentialPath.Trim()
+        if (-not (Test-Path -LiteralPath $credentialPath -PathType Leaf)) {
+            throw "Google Cloud credentials file was not found: $credentialPath"
+        }
+        $script:ResolvedCredentialPath = $credentialPath
+        Write-CredentialFilePermissionWarning -Path $credentialPath
+        $script:Credential = Read-GoogleCredential -Path $credentialPath
+        return
+    }
+    $adcPath = Get-GcloudAdcPath
+    if ($adcPath) {
+        $script:ResolvedCredentialPath = $adcPath
+        Write-CredentialFilePermissionWarning -Path $adcPath
+        $script:Credential = Read-GoogleCredential -Path $adcPath
+        return
+    }
+    if (-not (Test-MetadataServerAvailable -Synchronous)) {
+        throw "No Google Cloud credentials were found. Pass -ServiceAccountJson, set GOOGLE_APPLICATION_CREDENTIALS, run 'gcloud auth application-default login' for Application Default Credentials, or run on a Compute Engine instance with a service account."
+    }
+    $script:Credential = [pscustomobject]@{
+        Kind      = 'MetadataServer'
+        TokenUri  = (Get-MetadataServerTokenUri)
+        ProjectId = ''
+        Source    = 'Compute metadata server'
+    }
+}
+
+function Get-GcloudAdcPath {
+    $cloudsdkConfig = [string]$env:CLOUDSDK_CONFIG
+    if ($cloudsdkConfig -and $cloudsdkConfig.Trim()) {
+        $configuredPath = Join-Path $cloudsdkConfig.Trim() 'application_default_credentials.json'
+        if (Test-Path -LiteralPath $configuredPath -PathType Leaf) {
+            return $configuredPath
+        }
+        return ''
+    }
+
+    $appData = [string]$env:APPDATA
+    if ($appData -and $appData.Trim()) {
+        $roamingPath = Join-Path (Join-Path $appData.Trim() 'gcloud') 'application_default_credentials.json'
+        if (Test-Path -LiteralPath $roamingPath -PathType Leaf) {
+            return $roamingPath
+        }
+    }
+
+    $configRoot = [string]$env:XDG_CONFIG_HOME
+    if (-not $configRoot -or -not $configRoot.Trim()) {
+        $homeDir = [string]$env:USERPROFILE
+        if (-not $homeDir -or -not $homeDir.Trim()) {
+            $homeDir = [string]$env:HOME
+        }
+        if ($homeDir -and $homeDir.Trim()) {
+            $configRoot = Join-Path $homeDir.Trim() '.config'
+        }
+    }
+    if ($configRoot -and $configRoot.Trim()) {
+        $unixPath = Join-Path (Join-Path $configRoot.Trim() 'gcloud') 'application_default_credentials.json'
+        if (Test-Path -LiteralPath $unixPath -PathType Leaf) {
+            return $unixPath
+        }
+    }
+    return ''
 }
 
 function Get-MetadataHttpClient {
@@ -1330,831 +1572,6 @@ function Get-ConfiguredCredentialStatus {
         }
     }
     return $status
-}
-
-function Initialize-LogFile {
-    $logDirectory = Split-Path -Parent $script:LogPath
-    if ($logDirectory -and -not (Test-Path -LiteralPath $logDirectory)) {
-        New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
-    }
-
-    if ($script:LogMaxBytes -le 0 -or -not (Test-Path -LiteralPath $script:LogPath -PathType Leaf)) {
-        return
-    }
-    $logFile = Get-Item -LiteralPath $script:LogPath
-    if ($logFile.Length -lt $script:LogMaxBytes) {
-        return
-    }
-
-    $rotatedPath = $script:LogPath + '.old'
-    if (Test-Path -LiteralPath $rotatedPath -PathType Leaf) {
-        Remove-Item -LiteralPath $rotatedPath -Force
-    }
-    [System.IO.File]::Move($script:LogPath, $rotatedPath)
-}
-
-function Add-LocalLogLine {
-    param([Parameter(Mandatory = $true)][string]$Line)
-
-    if ($script:LogInitializedPath -ne $script:LogPath) {
-        try {
-            Initialize-LogFile
-            $script:LogInitializedPath = $script:LogPath
-        }
-        catch { }
-    }
-
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Line + [System.Environment]::NewLine)
-
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        $stream = $null
-        try {
-            $stream = [System.IO.FileStream]::new($script:LogPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-            $stream.Write($bytes, 0, $bytes.Length)
-            $stream.Flush()
-            return
-        }
-        catch {
-            if ($attempt -eq 3) {
-                return
-            }
-        }
-        finally {
-            if ($stream) {
-                $stream.Dispose()
-            }
-        }
-        Start-Sleep -Milliseconds (50 * $attempt)
-    }
-}
-
-function Get-CloudLogEventName {
-    param([Parameter(Mandatory = $true)][string]$Message)
-
-    if ($Message.StartsWith('ERROR:', [System.StringComparison]::Ordinal)) { return 'sync_failed' }
-    if ($Message.StartsWith('Sync completed:', [System.StringComparison]::Ordinal)) { return 'sync_completed' }
-    if ($Message.StartsWith('Skipped:', [System.StringComparison]::Ordinal)) { return 'sync_skipped' }
-    if ($Message.StartsWith('Syncing backup folder', [System.StringComparison]::Ordinal)) { return 'sync_started' }
-    if ($Message.StartsWith('DRY-RUN:', [System.StringComparison]::Ordinal)) { return 'sync_dry_run' }
-    return 'sync_log'
-}
-
-function Get-SyncDurationMs {
-    if ($script:SyncStartedAtUtc) {
-        try {
-            $elapsed = ([DateTime]::UtcNow - [datetime]$script:SyncStartedAtUtc).TotalMilliseconds
-            if ($elapsed -lt 0) {
-                return 0
-            }
-            return [int][Math]::Round($elapsed)
-        }
-        catch { }
-    }
-    return 0
-}
-
-function Get-SyncErrorType {
-    param(
-        [AllowEmptyString()][string]$Message = '',
-        [bool]$PathsValidated = $false,
-        [bool]$UploadStarted = $false
-    )
-
-    $text = [string]$Message
-    if ($text -match '(?i)credential|unauthorized|forbidden|permission|scope|authenticat|\b401\b|\b403\b') {
-        return 'auth'
-    }
-    if (-not $PathsValidated) {
-        return 'validation'
-    }
-    if ($text -match '(?i)source backup changed') {
-        return 'source_changed'
-    }
-    if ($text -match '(?i)timed out|timeout|name resolution|connection|network|service unavailable|HTTP 5[0-9][0-9]|\b429\b') {
-        return 'network'
-    }
-    if ($UploadStarted) {
-        return 'upload'
-    }
-    return 'sync'
-}
-
-function Add-CloudLogBufferEntry {
-    param(
-        [Parameter(Mandatory = $true)][string]$Message,
-        [AllowEmptyString()][string]$Severity = '',
-        [AllowEmptyString()][string]$Event = '',
-        $Fields = $null
-    )
-
-    if (-not $script:CloudLogBuffer -or $script:CloudLogFlushed) {
-        return
-    }
-    $resolvedSeverity = ''
-    if ($Severity -and $Severity.Trim()) {
-        $resolvedSeverity = $Severity.Trim().ToUpperInvariant()
-    }
-    elseif ($Message.StartsWith('ERROR:', [System.StringComparison]::Ordinal)) {
-        $resolvedSeverity = 'ERROR'
-    }
-    elseif ($Message.StartsWith('WARNING:', [System.StringComparison]::Ordinal) -or $Message.StartsWith('WARN:', [System.StringComparison]::Ordinal)) {
-        $resolvedSeverity = 'WARNING'
-    }
-    else {
-        $resolvedSeverity = 'INFO'
-    }
-    $resolvedEvent = ''
-    if ($Event -and $Event.Trim()) {
-        $resolvedEvent = $Event.Trim()
-    }
-    else {
-        $resolvedEvent = Get-CloudLogEventName -Message $Message
-    }
-    $fieldCopy = [ordered]@{}
-    if ($null -ne $Fields) {
-        if ($Fields -is [System.Collections.IDictionary]) {
-            foreach ($key in $Fields.Keys) {
-                $fieldCopy[[string]$key] = $Fields[$key]
-            }
-        }
-        else {
-            foreach ($property in $Fields.PSObject.Properties) {
-                $fieldCopy[[string]$property.Name] = $property.Value
-            }
-        }
-    }
-    [void]$script:CloudLogBuffer.Add([pscustomobject]@{
-        Timestamp = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
-        Severity  = $resolvedSeverity
-        Event     = $resolvedEvent
-        Message   = $Message
-        InsertId  = [guid]::NewGuid().ToString('N')
-        Fields    = $fieldCopy
-    })
-}
-
-function Get-CloudLogFlushRemainingSeconds {
-    param([datetime]$DeadlineUtc = [datetime]::MaxValue)
-
-    if ($DeadlineUtc.Ticks -eq [datetime]::MaxValue.Ticks) {
-        return [double]::PositiveInfinity
-    }
-    $target = $DeadlineUtc
-    if ($target.Kind -eq [System.DateTimeKind]::Local) {
-        $target = $target.ToUniversalTime()
-    }
-    return ($target - [DateTime]::UtcNow).TotalSeconds
-}
-
-function Write-LocalLogWarning {
-    param([Parameter(Mandatory = $true)][string]$Message)
-
-    try {
-        $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
-        Add-LocalLogLine -Line ('{0} WARN: {1}' -f $timestamp, $Message)
-    }
-    catch { }
-    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
-        try {
-            Add-CloudLogBufferEntry -Message $Message -Severity 'WARNING' -Event '' -Fields $null
-        }
-        catch { }
-    }
-}
-
-function Write-Log {
-    param(
-        [Parameter(Mandatory = $true)][string]$Message,
-        [AllowEmptyString()][string]$Event = '',
-        [AllowEmptyString()][string]$Severity = '',
-        $Fields = $null
-    )
-
-    $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
-    Add-LocalLogLine -Line ('{0} {1}' -f $timestamp, $Message)
-
-    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
-        try {
-            Add-CloudLogBufferEntry -Message $Message -Severity $Severity -Event $Event -Fields $Fields
-        }
-        catch { }
-    }
-}
-
-function Send-CloudLogEntries {
-    param(
-        [Parameter(Mandatory = $true)][string]$ProjectId,
-        [Parameter(Mandatory = $true)][object[]]$Entries,
-        [double]$TimeoutSec = 10,
-        [datetime]$DeadlineUtc = [datetime]::MaxValue
-    )
-
-    $machineName = ''
-    try {
-        $machineName = [System.Environment]::MachineName
-    }
-    catch { }
-
-    $logEntries = New-Object System.Collections.ArrayList
-    foreach ($entry in $Entries) {
-        $payload = [ordered]@{
-            message     = [string]$entry.Message
-            event       = [string]$entry.Event
-            application = 'tally-backup'
-        }
-        if ($script:SyncRunId) {
-            $payload['run_id'] = [string]$script:SyncRunId
-        }
-        if ($machineName) {
-            $payload['host'] = $machineName
-        }
-        if ($script:CloudCompanySegment) {
-            $payload['company'] = [string]$script:CloudCompanySegment
-        }
-        if ($entry.PSObject.Properties['Fields'] -and $null -ne $entry.Fields) {
-            $fields = $entry.Fields
-            if ($fields -is [System.Collections.IDictionary]) {
-                foreach ($key in $fields.Keys) {
-                    $payload[[string]$key] = $fields[$key]
-                }
-            }
-            else {
-                foreach ($property in $fields.PSObject.Properties) {
-                    $payload[[string]$property.Name] = $property.Value
-                }
-            }
-        }
-        $labels = [ordered]@{ application = 'tally-backup' }
-        if ($machineName) {
-            $labels['host'] = [string]$machineName
-        }
-        if ($script:CloudCompanySegment) {
-            $labels['company'] = [string]$script:CloudCompanySegment
-        }
-        if ($script:SyncRunId) {
-            $labels['run_id'] = [string]$script:SyncRunId
-        }
-        $insertId = ''
-        if ($entry.PSObject.Properties['InsertId'] -and $entry.InsertId) {
-            $insertId = [string]$entry.InsertId
-        }
-        else {
-            $insertId = [guid]::NewGuid().ToString('N')
-        }
-        [void]$logEntries.Add([ordered]@{
-            severity    = [string]$entry.Severity
-            timestamp   = [string]$entry.Timestamp
-            insertId    = $insertId
-            labels      = $labels
-            jsonPayload = $payload
-        })
-    }
-
-    $body = ([ordered]@{
-        logName  = ('projects/{0}/logs/tally-backup' -f $ProjectId)
-        resource = [ordered]@{
-            type   = 'global'
-            labels = [ordered]@{ project_id = $ProjectId }
-        }
-        entries = @($logEntries.ToArray())
-    } | ConvertTo-Json -Depth 8 -Compress)
-    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
-
-    $client = Get-GcsHttpClient
-    $attempt = 0
-    $forceRefresh = $false
-    while ($true) {
-        $attempt++
-        $remainingSec = Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc
-        if ($remainingSec -le 0) {
-            throw 'Cloud Logging request skipped: cloud logging flush budget exhausted.'
-        }
-        $requestTimeoutSec = [Math]::Min([Math]::Max(0.05, $TimeoutSec), [Math]::Max(0.05, $remainingSec))
-        $token = Get-AuthToken -ForceRefresh:$forceRefresh
-        $forceRefresh = $false
-        $request = $null
-        $content = $null
-        $response = $null
-        $errorInfo = $null
-        try {
-            $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]'https://logging.googleapis.com/v2/entries:write')
-            [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
-            $content = [System.Net.Http.ByteArrayContent]::new($bodyBytes)
-            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/json; charset=utf-8')
-            $request.Content = $content
-            $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec $requestTimeoutSec
-            $statusCode = [int]$response.StatusCode
-            if ($statusCode -ge 200 -and $statusCode -lt 300) {
-                $responseText = Read-HttpResponseText -Response $response
-                if ($responseText -and $responseText.Trim()) {
-                    try {
-                        $parsedResponse = $responseText | ConvertFrom-Json -ErrorAction Stop
-                        if ($null -ne $parsedResponse -and $parsedResponse.PSObject.Properties['partialSuccess'] -and $null -ne $parsedResponse.partialSuccess) {
-                            $errorCount = 0
-                            if ($parsedResponse.partialSuccess.PSObject.Properties['errorCount'] -and $null -ne $parsedResponse.partialSuccess.errorCount) {
-                                $errorCount = [int]$parsedResponse.partialSuccess.errorCount
-                            }
-                            if ($errorCount -gt 0) {
-                                $detail = ''
-                                try {
-                                    if ($parsedResponse.partialSuccess.PSObject.Properties['logEntryErrors'] -and $parsedResponse.partialSuccess.logEntryErrors) {
-                                        $entryErrors = @($parsedResponse.partialSuccess.logEntryErrors)
-                                        if ($entryErrors.Count -gt 0 -and $null -ne $entryErrors[0] -and $entryErrors[0].PSObject.Properties['error'] -and $null -ne $entryErrors[0].error -and $entryErrors[0].error.PSObject.Properties['message']) {
-                                            $detail = [string]$entryErrors[0].error.message
-                                        }
-                                    }
-                                }
-                                catch { }
-                                if (-not $detail) {
-                                    $detail = 'see Cloud Logging error details'
-                                }
-                                Write-LocalLogWarning ('Cloud Logging partially rejected {0} of {1} entries: {2}' -f $errorCount, $Entries.Count, $detail)
-                            }
-                        }
-                    }
-                    catch { }
-                }
-                return
-            }
-            $errorInfo = Get-HttpResponseErrorInfo -Response $response
-        }
-        catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
-        }
-        finally {
-            if ($response) { try { $response.Dispose() } catch { } }
-            if ($content) { try { $content.Dispose() } catch { } }
-            if ($request) { try { $request.Dispose() } catch { } }
-        }
-        if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Cloud Logging request failed.'; RetryAfter = '' }
-        }
-        if ($errorInfo.StatusCode -eq 401 -and $attempt -lt 2) {
-            if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le 0) {
-                throw 'Cloud Logging request failed: cloud logging flush budget exhausted before token refresh.'
-            }
-            $forceRefresh = $true
-            continue
-        }
-        if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt 2) {
-            $retryDelaySec = Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter
-            if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le $retryDelaySec) {
-                throw ('Cloud Logging request failed (HTTP {0}): {1} (cloud logging flush budget exhausted before retry)' -f $errorInfo.StatusCode, $errorInfo.Message)
-            }
-            Start-Sleep -Seconds $retryDelaySec
-            continue
-        }
-        throw ('Cloud Logging request failed (HTTP {0}): {1}' -f $errorInfo.StatusCode, $errorInfo.Message)
-    }
-}
-
-function Invoke-CloudLoggingFlush {
-    param(
-        [Parameter(Mandatory = $true)][object[]]$Entries,
-        [datetime]$DeadlineUtc = [datetime]::MaxValue
-    )
-
-    $entryList = @($Entries)
-    if ($entryList.Count -eq 0) {
-        return
-    }
-
-    $effectiveDeadline = $DeadlineUtc
-    if ($effectiveDeadline.Ticks -eq [datetime]::MaxValue.Ticks) {
-        $effectiveDeadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(1, [int]$script:CloudLogFlushBudgetSeconds))
-    }
-    elseif ($effectiveDeadline.Kind -eq [System.DateTimeKind]::Local) {
-        $effectiveDeadline = $effectiveDeadline.ToUniversalTime()
-    }
-
-    $script:CloudLogFlushDeadlineUtc = $effectiveDeadline
-    try {
-        if ($script:CloudLoggingProjectId) {
-            try {
-                $batchSize = 500
-                for ($start = 0; $start -lt $entryList.Count; $start += $batchSize) {
-                    if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $effectiveDeadline) -le 0) {
-                        Write-Log ('WARNING: Cloud Logging write skipped: cloud logging flush budget of {0} second(s) exhausted.' -f $script:CloudLogFlushBudgetSeconds)
-                        break
-                    }
-                    $end = [Math]::Min($start + $batchSize - 1, $entryList.Count - 1)
-                    $batch = @($entryList[$start..$end])
-                    Send-CloudLogEntries -ProjectId $script:CloudLoggingProjectId -Entries $batch -TimeoutSec $script:CloudLoggingBatchTimeoutSec -DeadlineUtc $effectiveDeadline
-                }
-            }
-            catch {
-                Write-Log ('WARNING: Cloud Logging write failed: {0}' -f $_.Exception.Message)
-            }
-        }
-    }
-    finally {
-        $script:CloudLogFlushDeadlineUtc = [datetime]::MaxValue
-    }
-}
-
-function Start-CloudLoggingFlushProcess {
-    param([Parameter(Mandatory = $true)][object[]]$Entries)
-
-    if (-not $script:CloudLoggingProjectId) {
-        return
-    }
-    if ($null -eq $script:Credential) {
-        Write-LocalLogWarning 'Skipping cloud logging flush: credentials were not available.'
-        return
-    }
-
-    $jobPath = ''
-    $workerScriptPath = ''
-    try {
-        $deadlineUtc = [DateTime]::UtcNow.AddSeconds([Math]::Max(1, [int]$script:CloudLogFlushBudgetSeconds))
-        $credentialKind = ''
-        if ($script:Credential.PSObject.Properties['Kind'] -and $script:Credential.Kind) {
-            $credentialKind = [string]$script:Credential.Kind
-        }
-        $job = [ordered]@{
-            FormatVersion    = 2
-            DeadlineUtc      = $deadlineUtc.ToString('o')
-            LogPath          = [string]$script:LogPath
-            RunId            = [string]$script:SyncRunId
-            ProjectId        = [string]$script:CloudLoggingProjectId
-            CompanySegment   = [string]$script:CloudCompanySegment
-            CredentialKind   = $credentialKind
-            CredentialPath   = [string]$script:ResolvedCredentialPath
-            Entries          = @($Entries)
-        }
-        $jobJson = $job | ConvertTo-Json -Depth 8
-        $tempRoot = [System.IO.Path]::GetTempPath()
-        $jobPath = Join-Path $tempRoot ('tally-backup-cloudlog-{0}.json' -f [guid]::NewGuid().ToString('N'))
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($jobPath, $jobJson, $utf8NoBom)
-
-        # Run the flush from a tiny generated script that only carries the
-        # helper functions it needs instead of re-parsing the full app script.
-        $workerScriptPath = Join-Path $tempRoot ('tally-backup-cloudflush-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
-        [System.IO.File]::WriteAllText($workerScriptPath, (Get-CloudLogFlushWorkerScript), $utf8NoBom)
-
-        $workerArguments = @(
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy', 'Bypass'
-        )
-        if ($env:OS -eq 'Windows_NT') {
-            $workerArguments += @('-WindowStyle', 'Hidden')
-        }
-        $workerArguments += @(
-            '-File', (ConvertTo-QuotedArgument $workerScriptPath),
-            '-JobPath', (ConvertTo-QuotedArgument $jobPath)
-        )
-        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $startInfo.FileName = Get-PowerShellExecutable -ForCurrentHost
-        $startInfo.Arguments = ($workerArguments -join ' ')
-        $startInfo.UseShellExecute = $false
-        $startInfo.CreateNoWindow = $true
-        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-        $startInfo.WorkingDirectory = $script:AppDir
-        # Detach the worker's standard handles so a caller capturing this
-        # process's output does not wait for the background flush to finish.
-        $startInfo.RedirectStandardInput = $true
-        $startInfo.RedirectStandardOutput = $true
-        $startInfo.RedirectStandardError = $true
-        $workerProcess = [System.Diagnostics.Process]::Start($startInfo)
-        if ($workerProcess) {
-            try { $workerProcess.Dispose() } catch { }
-        }
-    }
-    catch {
-        if ($jobPath -and (Test-Path -LiteralPath $jobPath)) {
-            try { Remove-Item -LiteralPath $jobPath -Force -ErrorAction SilentlyContinue } catch { }
-        }
-        if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {
-            try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }
-        }
-        Write-LocalLogWarning ('Could not start cloud logging flush worker: {0}' -f $_.Exception.Message)
-    }
-}
-
-function Complete-CloudLogging {
-    if ($script:CloudLogFlushed) {
-        return
-    }
-    $script:CloudLogFlushed = $true
-    $entries = @()
-    if ($script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
-        $entries = @($script:CloudLogBuffer.ToArray())
-    }
-    if ($entries.Count -eq 0) {
-        return
-    }
-
-    Start-CloudLoggingFlushProcess -Entries $entries
-}
-
-function Invoke-CloudLogFlushWorkerJob {
-    param([Parameter(Mandatory = $true)][string]$JobPath)
-
-    $ProgressPreference = 'SilentlyContinue'
-    $script:LogInitializedPath = ''
-    $script:LogMaxBytes = [long](5 * 1024 * 1024)
-    $script:CloudLogBuffer = $null
-    $script:CloudLogFlushed = $true
-    $script:CloudLoggingActive = $true
-    $script:CloudLoggingProjectId = ''
-    $script:CloudCompanySegment = ''
-    $script:GcsUploadBase = 'https://storage.googleapis.com/upload/storage/v1'
-    $script:GcsJsonBase = 'https://storage.googleapis.com/storage/v1'
-    $script:GcsHttpClient = $null
-    $script:MaxAttempts = 4
-    $script:Credential = $null
-    $script:AccessToken = ''
-    $script:AccessTokenRefreshAt = [DateTime]::MinValue
-    $script:CloudLogFlushDeadlineUtc = [datetime]::MaxValue
-    $script:CloudLogFlushBudgetSeconds = 20
-    $script:CloudLoggingBatchTimeoutSec = 10
-    $script:SyncRunId = ''
-    $script:ResolvedCredentialPath = ''
-    $flushJobPath = ''
-
-    try {
-        $flushJobPath = Get-FullPath -Path $JobPath.Trim()
-        $rawFlushJob = Get-Content -LiteralPath $flushJobPath -Raw -Encoding UTF8 -ErrorAction Stop
-        $flushJob = $rawFlushJob | ConvertFrom-Json -ErrorAction Stop
-
-        if ($flushJob.PSObject.Properties['LogPath'] -and $flushJob.LogPath) {
-            $script:LogPath = [string]$flushJob.LogPath
-        }
-        if ($flushJob.PSObject.Properties['RunId'] -and $flushJob.RunId) {
-            $script:SyncRunId = [string]$flushJob.RunId
-        }
-        if ($flushJob.PSObject.Properties['ProjectId'] -and $flushJob.ProjectId) {
-            $script:CloudLoggingProjectId = [string]$flushJob.ProjectId
-        }
-        if ($flushJob.PSObject.Properties['CompanySegment'] -and $flushJob.CompanySegment) {
-            $script:CloudCompanySegment = [string]$flushJob.CompanySegment
-        }
-
-        $flushDeadlineUtc = [datetime]::MaxValue
-        if ($flushJob.PSObject.Properties['DeadlineUtc'] -and $flushJob.DeadlineUtc) {
-            $flushDeadlineUtc = [DateTime]::Parse([string]$flushJob.DeadlineUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-        }
-
-        $flushCredentialKind = ''
-        if ($flushJob.PSObject.Properties['CredentialKind'] -and $flushJob.CredentialKind) {
-            $flushCredentialKind = [string]$flushJob.CredentialKind
-        }
-        $flushCredentialPath = ''
-        if ($flushJob.PSObject.Properties['CredentialPath'] -and $flushJob.CredentialPath) {
-            $flushCredentialPath = [string]$flushJob.CredentialPath
-        }
-        if ($flushCredentialPath -and (Test-Path -LiteralPath $flushCredentialPath -PathType Leaf)) {
-            $script:ResolvedCredentialPath = $flushCredentialPath
-            $script:Credential = Read-GoogleCredential -Path $flushCredentialPath
-        }
-        elseif ($flushCredentialKind -eq 'MetadataServer') {
-            $script:Credential = [pscustomobject]@{
-                Kind      = 'MetadataServer'
-                TokenUri  = (Get-MetadataServerTokenUri)
-                ProjectId = ''
-                Source    = 'Compute metadata server'
-            }
-        }
-        else {
-            throw 'Cloud logging flush job did not include usable credentials.'
-        }
-
-        $flushEntries = @()
-        if ($flushJob.PSObject.Properties['Entries'] -and $flushJob.Entries) {
-            $flushEntries = @($flushJob.Entries)
-        }
-        Invoke-CloudLoggingFlush -Entries $flushEntries -DeadlineUtc $flushDeadlineUtc
-    }
-    catch {
-        Write-LocalLogWarning ('Cloud logging flush worker failed: {0}' -f $_.Exception.Message)
-    }
-    finally {
-        if ($flushJobPath -and (Test-Path -LiteralPath $flushJobPath)) {
-            try { Remove-Item -LiteralPath $flushJobPath -Force -ErrorAction SilentlyContinue } catch { }
-        }
-        if ($script:GcsHttpClient) {
-            try { $script:GcsHttpClient.Dispose() } catch { }
-            $script:GcsHttpClient = $null
-        }
-    }
-}
-
-function Get-CloudLogFlushWorkerScript {
-    # Emit only the helper functions the flush worker calls (and their
-    # dependencies) so it does not parse the whole Tally-Backup.ps1.
-    $functionNames = @(
-        'Invoke-CloudLogFlushWorkerJob',
-        'Add-CloudLogBufferEntry',
-        'Add-LocalLogLine',
-        'ConvertFrom-DerIntegerBytes',
-        'ConvertFrom-PemPrivateKey',
-        'ConvertFrom-Pkcs1PrivateKey',
-        'ConvertFrom-Pkcs8PrivateKey',
-        'ConvertTo-Base64Url',
-        'Get-ApiErrorInfo',
-        'Get-AuthToken',
-        'Get-CloudLogEventName',
-        'Get-CloudLogFlushRemainingSeconds',
-        'Get-FullPath',
-        'Get-GcsHttpClient',
-        'Get-HttpResponseErrorInfo',
-        'Get-JwtSignatureBytes',
-        'Get-MetadataHttpClient',
-        'Get-MetadataServerHost',
-        'Get-MetadataServerToken',
-        'Get-MetadataServerTokenUri',
-        'Get-PaddedBytes',
-        'Get-ResponseHeaderValue',
-        'Get-RetryDelaySeconds',
-        'Initialize-LogFile',
-        'Invoke-CloudLoggingFlush',
-        'Invoke-HttpClientRequest',
-        'Invoke-OAuthTokenRequest',
-        'Read-AuthorizedUserCredential',
-        'Read-DerElement',
-        'Read-GoogleCredential',
-        'Read-HttpResponseText',
-        'Read-ServiceAccount',
-        'Send-CloudLogEntries',
-        'Test-TransientStatusCode',
-        'Write-LocalLogWarning',
-        'Write-Log'
-    )
-    $builder = New-Object System.Text.StringBuilder
-    [void]$builder.AppendLine('param([Parameter(Mandatory = $true)][string]$JobPath)')
-    [void]$builder.AppendLine('$ProgressPreference = ''SilentlyContinue''')
-    foreach ($name in $functionNames) {
-        $command = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
-        if ($null -eq $command) {
-            continue
-        }
-        $definitionText = ([string]$command.Definition).Replace('$script:', '$global:')
-        if ($definitionText -match '^\s*function\s+') {
-            $definitionText = [regex]::Replace($definitionText, '^(\s*function\s+)', '${1}global:')
-            [void]$builder.AppendLine($definitionText)
-        }
-        else {
-            [void]$builder.AppendLine(('function global:{0} {{' -f $name))
-            [void]$builder.AppendLine($definitionText)
-            [void]$builder.AppendLine('}')
-        }
-        [void]$builder.AppendLine()
-    }
-    [void]$builder.AppendLine('$workerScriptPath = $PSCommandPath')
-    [void]$builder.AppendLine('try {')
-    [void]$builder.AppendLine('    Invoke-CloudLogFlushWorkerJob -JobPath $JobPath')
-    [void]$builder.AppendLine('}')
-    [void]$builder.AppendLine('finally {')
-    [void]$builder.AppendLine('    if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {')
-    [void]$builder.AppendLine('        try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }')
-    [void]$builder.AppendLine('    }')
-    [void]$builder.AppendLine('}')
-    return $builder.ToString()
-}
-
-function Test-IsVolatileFilePath {
-    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path)
-
-    if (-not $Path) {
-        return $false
-    }
-    $leaf = [System.IO.Path]::GetFileName($Path)
-    if (-not $leaf) {
-        return $false
-    }
-    $lowerLeaf = $leaf.ToLowerInvariant()
-    if ($lowerLeaf -eq '.ds_store' -or $lowerLeaf -eq 'thumbs.db') {
-        return $true
-    }
-    if ($leaf.StartsWith('~$', [System.StringComparison]::Ordinal)) {
-        return $true
-    }
-    if ($lowerLeaf.EndsWith('.tmp') -or $lowerLeaf.EndsWith('.temp') -or $lowerLeaf.EndsWith('.lck') -or $lowerLeaf.EndsWith('.lock') -or $lowerLeaf.EndsWith('.crdownload') -or $lowerLeaf.EndsWith('.part')) {
-        return $true
-    }
-    return $false
-}
-
-function Get-BackupSourceFiles {
-    param([Parameter(Mandatory = $true)][string]$SourcePath)
-
-    $results = New-Object System.Collections.Generic.List[System.IO.FileInfo]
-    $root = $SourcePath
-    try {
-        $root = (Resolve-Path -LiteralPath $SourcePath).Path
-    }
-    catch {
-        throw ("Failed to resolve backup source path '{0}': {1}" -f $SourcePath, $_.Exception.Message)
-    }
-    $stack = New-Object System.Collections.Generic.Stack[string]
-    $stack.Push($root)
-    while ($stack.Count -gt 0) {
-        $current = $stack.Pop()
-        $filePaths = @()
-        try {
-            $filePaths = @([System.IO.Directory]::EnumerateFiles($current))
-        }
-        catch {
-            throw ("Failed to enumerate files in backup folder '{0}': {1}" -f $current, $_.Exception.Message)
-        }
-        foreach ($filePath in $filePaths) {
-            # Inlined Test-IsVolatileFilePath: this runs once per file and a
-            # PowerShell function call per file is measurable on large folders.
-            $leaf = [System.IO.Path]::GetFileName($filePath)
-            if ($leaf) {
-                $lowerLeaf = $leaf.ToLowerInvariant()
-                if ($lowerLeaf -eq '.ds_store' -or $lowerLeaf -eq 'thumbs.db' -or
-                    $leaf.StartsWith('~$', [System.StringComparison]::Ordinal) -or
-                    $lowerLeaf.EndsWith('.tmp') -or $lowerLeaf.EndsWith('.temp') -or
-                    $lowerLeaf.EndsWith('.lck') -or $lowerLeaf.EndsWith('.lock') -or
-                    $lowerLeaf.EndsWith('.crdownload') -or $lowerLeaf.EndsWith('.part')) {
-                    continue
-                }
-            }
-            try {
-                $fileInfo = [System.IO.FileInfo]::new($filePath)
-                $null = $fileInfo.Length
-                # Skip symlinked files too, not just reparse-point directories.
-                if (($fileInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    continue
-                }
-            }
-            catch {
-                throw ("Failed to inspect backup file '{0}': {1}" -f $filePath, $_.Exception.Message)
-            }
-            [void]$results.Add($fileInfo)
-        }
-        $dirPaths = @()
-        try {
-            $dirPaths = @([System.IO.Directory]::EnumerateDirectories($current))
-        }
-        catch {
-            throw ("Failed to enumerate folders in backup folder '{0}': {1}" -f $current, $_.Exception.Message)
-        }
-        foreach ($dirPath in $dirPaths) {
-            $attributes = $null
-            try {
-                $attributes = [System.IO.File]::GetAttributes($dirPath)
-            }
-            catch {
-                throw ("Failed to inspect backup folder '{0}': {1}" -f $dirPath, $_.Exception.Message)
-            }
-            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                continue
-            }
-            $stack.Push($dirPath)
-        }
-    }
-    $count = $results.Count
-    if ($count -eq 0) {
-        return @()
-    }
-    # Sort with a .NET comparer instead of the Sort-Object pipeline: same
-    # case-insensitive culture ordering, far less overhead on big folders.
-    $sortedFiles = New-Object System.IO.FileInfo[] $count
-    $sortKeys = New-Object string[] $count
-    for ($index = 0; $index -lt $count; $index++) {
-        $sortedFiles[$index] = $results[$index]
-        $sortKeys[$index] = $results[$index].FullName
-    }
-    [System.Array]::Sort($sortKeys, $sortedFiles, [System.Collections.IComparer][System.StringComparer]::CurrentCultureIgnoreCase)
-    return $sortedFiles
-}
-
-function Get-BackupFingerprint {
-    param(
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.IO.FileInfo[]]$Files,
-        [Parameter(Mandatory = $true)][string]$RootPath
-    )
-
-    $root = $RootPath.TrimEnd([char[]]@('\', '/'))
-    $manifest = New-Object System.Text.StringBuilder
-    $orderedFiles = @()
-    if ($null -ne $Files) {
-        $orderedFiles = @($Files)
-    }
-    foreach ($file in $orderedFiles) {
-        $relativePath = $file.FullName.Substring($root.Length).TrimStart([char[]]@('\', '/'))
-        [void]$manifest.AppendLine(
-            ('{0}|{1}|{2}' -f $relativePath, $file.Length, $file.LastWriteTimeUtc.Ticks)
-        )
-    }
-
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($manifest.ToString())
-        $hash = $sha256.ComputeHash($bytes)
-        return ([BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
-    }
-    finally {
-        $sha256.Dispose()
-    }
 }
 
 function ConvertTo-Base64Url {
@@ -3239,6 +2656,53 @@ function New-GcsResumableSession {
         throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
     }
     return $sessionUri
+}
+# ===== src/30-sync-engine.ps1 =====
+
+function Write-SyncResultFile {
+    param(
+        [AllowEmptyString()][string]$Path = '',
+        [Parameter(Mandatory = $true)][string]$Status,
+        [AllowEmptyString()][string]$Message = '',
+        [AllowEmptyString()][string]$SnapshotUri = '',
+        $FileCount = $null,
+        [AllowEmptyString()][string]$CompanyName = ''
+    )
+
+    if (-not $Path -or -not $Path.Trim()) {
+        return
+    }
+    try {
+        $targetPath = $Path.Trim()
+        $directory = Split-Path -Parent $targetPath
+        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        }
+        $fileCountValue = $null
+        if ($null -ne $FileCount) {
+            $fileCountValue = [int]$FileCount
+        }
+        $payload = [ordered]@{
+            Status      = $Status
+            Message     = [string]$Message
+            SnapshotUri = [string]$SnapshotUri
+            FileCount   = $fileCountValue
+            CompanyName = [string]$CompanyName
+            TimestampUtc = [DateTime]::UtcNow.ToString('o')
+        } | ConvertTo-Json -Depth 4
+        $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($tempPath, $payload, $utf8NoBom)
+            Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
+        }
+        finally {
+            if (Test-Path -LiteralPath $tempPath) {
+                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    catch { }
 }
 
 function Send-GcsFile {
@@ -5147,6 +4611,603 @@ function Send-GcsUploadBatch {
     }
     return $uploadedCount
 }
+# ===== src/40-cloud-logging.ps1 =====
+
+function Get-CloudLogEventName {
+    param([Parameter(Mandatory = $true)][string]$Message)
+
+    if ($Message.StartsWith('ERROR:', [System.StringComparison]::Ordinal)) { return 'sync_failed' }
+    if ($Message.StartsWith('Sync completed:', [System.StringComparison]::Ordinal)) { return 'sync_completed' }
+    if ($Message.StartsWith('Skipped:', [System.StringComparison]::Ordinal)) { return 'sync_skipped' }
+    if ($Message.StartsWith('Syncing backup folder', [System.StringComparison]::Ordinal)) { return 'sync_started' }
+    if ($Message.StartsWith('DRY-RUN:', [System.StringComparison]::Ordinal)) { return 'sync_dry_run' }
+    return 'sync_log'
+}
+
+function Get-SyncDurationMs {
+    if ($script:SyncStartedAtUtc) {
+        try {
+            $elapsed = ([DateTime]::UtcNow - [datetime]$script:SyncStartedAtUtc).TotalMilliseconds
+            if ($elapsed -lt 0) {
+                return 0
+            }
+            return [int][Math]::Round($elapsed)
+        }
+        catch { }
+    }
+    return 0
+}
+
+function Get-SyncErrorType {
+    param(
+        [AllowEmptyString()][string]$Message = '',
+        [bool]$PathsValidated = $false,
+        [bool]$UploadStarted = $false
+    )
+
+    $text = [string]$Message
+    if ($text -match '(?i)credential|unauthorized|forbidden|permission|scope|authenticat|\b401\b|\b403\b') {
+        return 'auth'
+    }
+    if (-not $PathsValidated) {
+        return 'validation'
+    }
+    if ($text -match '(?i)source backup changed') {
+        return 'source_changed'
+    }
+    if ($text -match '(?i)timed out|timeout|name resolution|connection|network|service unavailable|HTTP 5[0-9][0-9]|\b429\b') {
+        return 'network'
+    }
+    if ($UploadStarted) {
+        return 'upload'
+    }
+    return 'sync'
+}
+
+function Add-CloudLogBufferEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [AllowEmptyString()][string]$Severity = '',
+        [AllowEmptyString()][string]$Event = '',
+        $Fields = $null
+    )
+
+    if (-not $script:CloudLogBuffer -or $script:CloudLogFlushed) {
+        return
+    }
+    $resolvedSeverity = ''
+    if ($Severity -and $Severity.Trim()) {
+        $resolvedSeverity = $Severity.Trim().ToUpperInvariant()
+    }
+    elseif ($Message.StartsWith('ERROR:', [System.StringComparison]::Ordinal)) {
+        $resolvedSeverity = 'ERROR'
+    }
+    elseif ($Message.StartsWith('WARNING:', [System.StringComparison]::Ordinal) -or $Message.StartsWith('WARN:', [System.StringComparison]::Ordinal)) {
+        $resolvedSeverity = 'WARNING'
+    }
+    else {
+        $resolvedSeverity = 'INFO'
+    }
+    $resolvedEvent = ''
+    if ($Event -and $Event.Trim()) {
+        $resolvedEvent = $Event.Trim()
+    }
+    else {
+        $resolvedEvent = Get-CloudLogEventName -Message $Message
+    }
+    $fieldCopy = [ordered]@{}
+    if ($null -ne $Fields) {
+        if ($Fields -is [System.Collections.IDictionary]) {
+            foreach ($key in $Fields.Keys) {
+                $fieldCopy[[string]$key] = $Fields[$key]
+            }
+        }
+        else {
+            foreach ($property in $Fields.PSObject.Properties) {
+                $fieldCopy[[string]$property.Name] = $property.Value
+            }
+        }
+    }
+    [void]$script:CloudLogBuffer.Add([pscustomobject]@{
+        Timestamp = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+        Severity  = $resolvedSeverity
+        Event     = $resolvedEvent
+        Message   = $Message
+        InsertId  = [guid]::NewGuid().ToString('N')
+        Fields    = $fieldCopy
+    })
+}
+
+function Get-CloudLogFlushRemainingSeconds {
+    param([datetime]$DeadlineUtc = [datetime]::MaxValue)
+
+    if ($DeadlineUtc.Ticks -eq [datetime]::MaxValue.Ticks) {
+        return [double]::PositiveInfinity
+    }
+    $target = $DeadlineUtc
+    if ($target.Kind -eq [System.DateTimeKind]::Local) {
+        $target = $target.ToUniversalTime()
+    }
+    return ($target - [DateTime]::UtcNow).TotalSeconds
+}
+
+function Send-CloudLogEntries {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectId,
+        [Parameter(Mandatory = $true)][object[]]$Entries,
+        [double]$TimeoutSec = 10,
+        [datetime]$DeadlineUtc = [datetime]::MaxValue
+    )
+
+    $machineName = ''
+    try {
+        $machineName = [System.Environment]::MachineName
+    }
+    catch { }
+
+    $logEntries = New-Object System.Collections.ArrayList
+    foreach ($entry in $Entries) {
+        $payload = [ordered]@{
+            message     = [string]$entry.Message
+            event       = [string]$entry.Event
+            application = 'tally-backup'
+        }
+        if ($script:SyncRunId) {
+            $payload['run_id'] = [string]$script:SyncRunId
+        }
+        if ($machineName) {
+            $payload['host'] = $machineName
+        }
+        if ($script:CloudCompanySegment) {
+            $payload['company'] = [string]$script:CloudCompanySegment
+        }
+        if ($entry.PSObject.Properties['Fields'] -and $null -ne $entry.Fields) {
+            $fields = $entry.Fields
+            if ($fields -is [System.Collections.IDictionary]) {
+                foreach ($key in $fields.Keys) {
+                    $payload[[string]$key] = $fields[$key]
+                }
+            }
+            else {
+                foreach ($property in $fields.PSObject.Properties) {
+                    $payload[[string]$property.Name] = $property.Value
+                }
+            }
+        }
+        $labels = [ordered]@{ application = 'tally-backup' }
+        if ($machineName) {
+            $labels['host'] = [string]$machineName
+        }
+        if ($script:CloudCompanySegment) {
+            $labels['company'] = [string]$script:CloudCompanySegment
+        }
+        if ($script:SyncRunId) {
+            $labels['run_id'] = [string]$script:SyncRunId
+        }
+        $insertId = ''
+        if ($entry.PSObject.Properties['InsertId'] -and $entry.InsertId) {
+            $insertId = [string]$entry.InsertId
+        }
+        else {
+            $insertId = [guid]::NewGuid().ToString('N')
+        }
+        [void]$logEntries.Add([ordered]@{
+            severity    = [string]$entry.Severity
+            timestamp   = [string]$entry.Timestamp
+            insertId    = $insertId
+            labels      = $labels
+            jsonPayload = $payload
+        })
+    }
+
+    $body = ([ordered]@{
+        logName  = ('projects/{0}/logs/tally-backup' -f $ProjectId)
+        resource = [ordered]@{
+            type   = 'global'
+            labels = [ordered]@{ project_id = $ProjectId }
+        }
+        entries = @($logEntries.ToArray())
+    } | ConvertTo-Json -Depth 8 -Compress)
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+
+    $client = Get-GcsHttpClient
+    $attempt = 0
+    $forceRefresh = $false
+    while ($true) {
+        $attempt++
+        $remainingSec = Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc
+        if ($remainingSec -le 0) {
+            throw 'Cloud Logging request skipped: cloud logging flush budget exhausted.'
+        }
+        $requestTimeoutSec = [Math]::Min([Math]::Max(0.05, $TimeoutSec), [Math]::Max(0.05, $remainingSec))
+        $token = Get-AuthToken -ForceRefresh:$forceRefresh
+        $forceRefresh = $false
+        $request = $null
+        $content = $null
+        $response = $null
+        $errorInfo = $null
+        try {
+            $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]'https://logging.googleapis.com/v2/entries:write')
+            [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
+            $content = [System.Net.Http.ByteArrayContent]::new($bodyBytes)
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/json; charset=utf-8')
+            $request.Content = $content
+            $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec $requestTimeoutSec
+            $statusCode = [int]$response.StatusCode
+            if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                $responseText = Read-HttpResponseText -Response $response
+                if ($responseText -and $responseText.Trim()) {
+                    try {
+                        $parsedResponse = $responseText | ConvertFrom-Json -ErrorAction Stop
+                        if ($null -ne $parsedResponse -and $parsedResponse.PSObject.Properties['partialSuccess'] -and $null -ne $parsedResponse.partialSuccess) {
+                            $errorCount = 0
+                            if ($parsedResponse.partialSuccess.PSObject.Properties['errorCount'] -and $null -ne $parsedResponse.partialSuccess.errorCount) {
+                                $errorCount = [int]$parsedResponse.partialSuccess.errorCount
+                            }
+                            if ($errorCount -gt 0) {
+                                $detail = ''
+                                try {
+                                    if ($parsedResponse.partialSuccess.PSObject.Properties['logEntryErrors'] -and $parsedResponse.partialSuccess.logEntryErrors) {
+                                        $entryErrors = @($parsedResponse.partialSuccess.logEntryErrors)
+                                        if ($entryErrors.Count -gt 0 -and $null -ne $entryErrors[0] -and $entryErrors[0].PSObject.Properties['error'] -and $null -ne $entryErrors[0].error -and $entryErrors[0].error.PSObject.Properties['message']) {
+                                            $detail = [string]$entryErrors[0].error.message
+                                        }
+                                    }
+                                }
+                                catch { }
+                                if (-not $detail) {
+                                    $detail = 'see Cloud Logging error details'
+                                }
+                                Write-LocalLogWarning ('Cloud Logging partially rejected {0} of {1} entries: {2}' -f $errorCount, $Entries.Count, $detail)
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                return
+            }
+            $errorInfo = Get-HttpResponseErrorInfo -Response $response
+        }
+        catch {
+            $errorInfo = [pscustomobject]@{
+                StatusCode = 0
+                Message    = $_.Exception.Message
+                RetryAfter = ''
+            }
+        }
+        finally {
+            if ($response) { try { $response.Dispose() } catch { } }
+            if ($content) { try { $content.Dispose() } catch { } }
+            if ($request) { try { $request.Dispose() } catch { } }
+        }
+        if ($null -eq $errorInfo) {
+            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Cloud Logging request failed.'; RetryAfter = '' }
+        }
+        if ($errorInfo.StatusCode -eq 401 -and $attempt -lt 2) {
+            if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le 0) {
+                throw 'Cloud Logging request failed: cloud logging flush budget exhausted before token refresh.'
+            }
+            $forceRefresh = $true
+            continue
+        }
+        if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt 2) {
+            $retryDelaySec = Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter
+            if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le $retryDelaySec) {
+                throw ('Cloud Logging request failed (HTTP {0}): {1} (cloud logging flush budget exhausted before retry)' -f $errorInfo.StatusCode, $errorInfo.Message)
+            }
+            Start-Sleep -Seconds $retryDelaySec
+            continue
+        }
+        throw ('Cloud Logging request failed (HTTP {0}): {1}' -f $errorInfo.StatusCode, $errorInfo.Message)
+    }
+}
+
+function Invoke-CloudLoggingFlush {
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Entries,
+        [datetime]$DeadlineUtc = [datetime]::MaxValue
+    )
+
+    $entryList = @($Entries)
+    if ($entryList.Count -eq 0) {
+        return
+    }
+
+    $effectiveDeadline = $DeadlineUtc
+    if ($effectiveDeadline.Ticks -eq [datetime]::MaxValue.Ticks) {
+        $effectiveDeadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(1, [int]$script:CloudLogFlushBudgetSeconds))
+    }
+    elseif ($effectiveDeadline.Kind -eq [System.DateTimeKind]::Local) {
+        $effectiveDeadline = $effectiveDeadline.ToUniversalTime()
+    }
+
+    $script:CloudLogFlushDeadlineUtc = $effectiveDeadline
+    try {
+        if ($script:CloudLoggingProjectId) {
+            try {
+                $batchSize = 500
+                for ($start = 0; $start -lt $entryList.Count; $start += $batchSize) {
+                    if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $effectiveDeadline) -le 0) {
+                        Write-Log ('WARNING: Cloud Logging write skipped: cloud logging flush budget of {0} second(s) exhausted.' -f $script:CloudLogFlushBudgetSeconds)
+                        break
+                    }
+                    $end = [Math]::Min($start + $batchSize - 1, $entryList.Count - 1)
+                    $batch = @($entryList[$start..$end])
+                    Send-CloudLogEntries -ProjectId $script:CloudLoggingProjectId -Entries $batch -TimeoutSec $script:CloudLoggingBatchTimeoutSec -DeadlineUtc $effectiveDeadline
+                }
+            }
+            catch {
+                Write-Log ('WARNING: Cloud Logging write failed: {0}' -f $_.Exception.Message)
+            }
+        }
+    }
+    finally {
+        $script:CloudLogFlushDeadlineUtc = [datetime]::MaxValue
+    }
+}
+
+function Start-CloudLoggingFlushProcess {
+    param([Parameter(Mandatory = $true)][object[]]$Entries)
+
+    if (-not $script:CloudLoggingProjectId) {
+        return
+    }
+    if ($null -eq $script:Credential) {
+        Write-LocalLogWarning 'Skipping cloud logging flush: credentials were not available.'
+        return
+    }
+
+    $jobPath = ''
+    $workerScriptPath = ''
+    try {
+        $deadlineUtc = [DateTime]::UtcNow.AddSeconds([Math]::Max(1, [int]$script:CloudLogFlushBudgetSeconds))
+        $credentialKind = ''
+        if ($script:Credential.PSObject.Properties['Kind'] -and $script:Credential.Kind) {
+            $credentialKind = [string]$script:Credential.Kind
+        }
+        $job = [ordered]@{
+            FormatVersion    = 2
+            DeadlineUtc      = $deadlineUtc.ToString('o')
+            LogPath          = [string]$script:LogPath
+            RunId            = [string]$script:SyncRunId
+            ProjectId        = [string]$script:CloudLoggingProjectId
+            CompanySegment   = [string]$script:CloudCompanySegment
+            CredentialKind   = $credentialKind
+            CredentialPath   = [string]$script:ResolvedCredentialPath
+            Entries          = @($Entries)
+        }
+        $jobJson = $job | ConvertTo-Json -Depth 8
+        $tempRoot = [System.IO.Path]::GetTempPath()
+        $jobPath = Join-Path $tempRoot ('tally-backup-cloudlog-{0}.json' -f [guid]::NewGuid().ToString('N'))
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($jobPath, $jobJson, $utf8NoBom)
+
+        # Run the flush from a tiny generated script that only carries the
+        # helper functions it needs instead of re-parsing the full app script.
+        $workerScriptPath = Join-Path $tempRoot ('tally-backup-cloudflush-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
+        [System.IO.File]::WriteAllText($workerScriptPath, (Get-CloudLogFlushWorkerScript), $utf8NoBom)
+
+        $workerArguments = @(
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy', 'Bypass'
+        )
+        if ($env:OS -eq 'Windows_NT') {
+            $workerArguments += @('-WindowStyle', 'Hidden')
+        }
+        $workerArguments += @(
+            '-File', (ConvertTo-QuotedArgument $workerScriptPath),
+            '-JobPath', (ConvertTo-QuotedArgument $jobPath)
+        )
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = Get-PowerShellExecutable -ForCurrentHost
+        $startInfo.Arguments = ($workerArguments -join ' ')
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        $startInfo.WorkingDirectory = $script:AppDir
+        # Detach the worker's standard handles so a caller capturing this
+        # process's output does not wait for the background flush to finish.
+        $startInfo.RedirectStandardInput = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $workerProcess = [System.Diagnostics.Process]::Start($startInfo)
+        if ($workerProcess) {
+            try { $workerProcess.Dispose() } catch { }
+        }
+    }
+    catch {
+        if ($jobPath -and (Test-Path -LiteralPath $jobPath)) {
+            try { Remove-Item -LiteralPath $jobPath -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {
+            try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        Write-LocalLogWarning ('Could not start cloud logging flush worker: {0}' -f $_.Exception.Message)
+    }
+}
+
+function Complete-CloudLogging {
+    if ($script:CloudLogFlushed) {
+        return
+    }
+    $script:CloudLogFlushed = $true
+    $entries = @()
+    if ($script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
+        $entries = @($script:CloudLogBuffer.ToArray())
+    }
+    if ($entries.Count -eq 0) {
+        return
+    }
+
+    Start-CloudLoggingFlushProcess -Entries $entries
+}
+
+function Invoke-CloudLogFlushWorkerJob {
+    param([Parameter(Mandatory = $true)][string]$JobPath)
+
+    $ProgressPreference = 'SilentlyContinue'
+    $script:LogInitializedPath = ''
+    $script:LogMaxBytes = [long](5 * 1024 * 1024)
+    $script:CloudLogBuffer = $null
+    $script:CloudLogFlushed = $true
+    $script:CloudLoggingActive = $true
+    $script:CloudLoggingProjectId = ''
+    $script:CloudCompanySegment = ''
+    $script:GcsUploadBase = 'https://storage.googleapis.com/upload/storage/v1'
+    $script:GcsJsonBase = 'https://storage.googleapis.com/storage/v1'
+    $script:GcsHttpClient = $null
+    $script:MaxAttempts = 4
+    $script:Credential = $null
+    $script:AccessToken = ''
+    $script:AccessTokenRefreshAt = [DateTime]::MinValue
+    $script:CloudLogFlushDeadlineUtc = [datetime]::MaxValue
+    $script:CloudLogFlushBudgetSeconds = 20
+    $script:CloudLoggingBatchTimeoutSec = 10
+    $script:SyncRunId = ''
+    $script:ResolvedCredentialPath = ''
+    $flushJobPath = ''
+
+    try {
+        $flushJobPath = Get-FullPath -Path $JobPath.Trim()
+        $rawFlushJob = Get-Content -LiteralPath $flushJobPath -Raw -Encoding UTF8 -ErrorAction Stop
+        $flushJob = $rawFlushJob | ConvertFrom-Json -ErrorAction Stop
+
+        if ($flushJob.PSObject.Properties['LogPath'] -and $flushJob.LogPath) {
+            $script:LogPath = [string]$flushJob.LogPath
+        }
+        if ($flushJob.PSObject.Properties['RunId'] -and $flushJob.RunId) {
+            $script:SyncRunId = [string]$flushJob.RunId
+        }
+        if ($flushJob.PSObject.Properties['ProjectId'] -and $flushJob.ProjectId) {
+            $script:CloudLoggingProjectId = [string]$flushJob.ProjectId
+        }
+        if ($flushJob.PSObject.Properties['CompanySegment'] -and $flushJob.CompanySegment) {
+            $script:CloudCompanySegment = [string]$flushJob.CompanySegment
+        }
+
+        $flushDeadlineUtc = [datetime]::MaxValue
+        if ($flushJob.PSObject.Properties['DeadlineUtc'] -and $flushJob.DeadlineUtc) {
+            $flushDeadlineUtc = [DateTime]::Parse([string]$flushJob.DeadlineUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        }
+
+        $flushCredentialKind = ''
+        if ($flushJob.PSObject.Properties['CredentialKind'] -and $flushJob.CredentialKind) {
+            $flushCredentialKind = [string]$flushJob.CredentialKind
+        }
+        $flushCredentialPath = ''
+        if ($flushJob.PSObject.Properties['CredentialPath'] -and $flushJob.CredentialPath) {
+            $flushCredentialPath = [string]$flushJob.CredentialPath
+        }
+        if ($flushCredentialPath -and (Test-Path -LiteralPath $flushCredentialPath -PathType Leaf)) {
+            $script:ResolvedCredentialPath = $flushCredentialPath
+            $script:Credential = Read-GoogleCredential -Path $flushCredentialPath
+        }
+        elseif ($flushCredentialKind -eq 'MetadataServer') {
+            $script:Credential = [pscustomobject]@{
+                Kind      = 'MetadataServer'
+                TokenUri  = (Get-MetadataServerTokenUri)
+                ProjectId = ''
+                Source    = 'Compute metadata server'
+            }
+        }
+        else {
+            throw 'Cloud logging flush job did not include usable credentials.'
+        }
+
+        $flushEntries = @()
+        if ($flushJob.PSObject.Properties['Entries'] -and $flushJob.Entries) {
+            $flushEntries = @($flushJob.Entries)
+        }
+        Invoke-CloudLoggingFlush -Entries $flushEntries -DeadlineUtc $flushDeadlineUtc
+    }
+    catch {
+        Write-LocalLogWarning ('Cloud logging flush worker failed: {0}' -f $_.Exception.Message)
+    }
+    finally {
+        if ($flushJobPath -and (Test-Path -LiteralPath $flushJobPath)) {
+            try { Remove-Item -LiteralPath $flushJobPath -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        if ($script:GcsHttpClient) {
+            try { $script:GcsHttpClient.Dispose() } catch { }
+            $script:GcsHttpClient = $null
+        }
+    }
+}
+
+function Get-CloudLogFlushWorkerScript {
+    # Emit only the helper functions the flush worker calls (and their
+    # dependencies) so it does not parse the whole Tally-Backup.ps1.
+    $functionNames = @(
+        'Invoke-CloudLogFlushWorkerJob',
+        'Add-CloudLogBufferEntry',
+        'Add-LocalLogLine',
+        'ConvertFrom-DerIntegerBytes',
+        'ConvertFrom-PemPrivateKey',
+        'ConvertFrom-Pkcs1PrivateKey',
+        'ConvertFrom-Pkcs8PrivateKey',
+        'ConvertTo-Base64Url',
+        'Get-ApiErrorInfo',
+        'Get-AuthToken',
+        'Get-CloudLogEventName',
+        'Get-CloudLogFlushRemainingSeconds',
+        'Get-FullPath',
+        'Get-GcsHttpClient',
+        'Get-HttpResponseErrorInfo',
+        'Get-JwtSignatureBytes',
+        'Get-MetadataHttpClient',
+        'Get-MetadataServerHost',
+        'Get-MetadataServerToken',
+        'Get-MetadataServerTokenUri',
+        'Get-PaddedBytes',
+        'Get-ResponseHeaderValue',
+        'Get-RetryDelaySeconds',
+        'Initialize-LogFile',
+        'Invoke-CloudLoggingFlush',
+        'Invoke-HttpClientRequest',
+        'Invoke-OAuthTokenRequest',
+        'Read-AuthorizedUserCredential',
+        'Read-DerElement',
+        'Read-GoogleCredential',
+        'Read-HttpResponseText',
+        'Read-ServiceAccount',
+        'Send-CloudLogEntries',
+        'Test-TransientStatusCode',
+        'Write-LocalLogWarning',
+        'Write-Log'
+    )
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.AppendLine('param([Parameter(Mandatory = $true)][string]$JobPath)')
+    [void]$builder.AppendLine('$ProgressPreference = ''SilentlyContinue''')
+    foreach ($name in $functionNames) {
+        $command = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
+        if ($null -eq $command) {
+            continue
+        }
+        $definitionText = ([string]$command.Definition).Replace('$script:', '$global:')
+        if ($definitionText -match '^\s*function\s+') {
+            $definitionText = [regex]::Replace($definitionText, '^(\s*function\s+)', '${1}global:')
+            [void]$builder.AppendLine($definitionText)
+        }
+        else {
+            [void]$builder.AppendLine(('function global:{0} {{' -f $name))
+            [void]$builder.AppendLine($definitionText)
+            [void]$builder.AppendLine('}')
+        }
+        [void]$builder.AppendLine()
+    }
+    [void]$builder.AppendLine('$workerScriptPath = $PSCommandPath')
+    [void]$builder.AppendLine('try {')
+    [void]$builder.AppendLine('    Invoke-CloudLogFlushWorkerJob -JobPath $JobPath')
+    [void]$builder.AppendLine('}')
+    [void]$builder.AppendLine('finally {')
+    [void]$builder.AppendLine('    if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {')
+    [void]$builder.AppendLine('        try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }')
+    [void]$builder.AppendLine('    }')
+    [void]$builder.AppendLine('}')
+    return $builder.ToString()
+}
+# ===== src/50-tray.ps1 =====
 
 function New-TrayIcon {
     param(
@@ -6490,57 +6551,6 @@ function Show-SettingsDialog {
     }
 }
 
-function Get-FileLength {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        try {
-            return [long](Get-Item -LiteralPath $Path).Length
-        }
-        catch {
-            return [long]0
-        }
-    }
-    return [long]0
-}
-
-function Get-NewLogLines {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][long]$Offset
-    )
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return @()
-    }
-    $stream = $null
-    $reader = $null
-    try {
-        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        if ($Offset -gt $stream.Length) {
-            $Offset = 0
-        }
-        [void]$stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
-        $reader = [System.IO.StreamReader]::new($stream)
-        $text = $reader.ReadToEnd()
-        if (-not $text) {
-            return @()
-        }
-        return @($text -split "\r?\n" | Where-Object { $_.Trim() })
-    }
-    catch {
-        return @()
-    }
-    finally {
-        if ($reader) {
-            $reader.Dispose()
-        }
-        elseif ($stream) {
-            $stream.Dispose()
-        }
-    }
-}
-
 function Open-LogFromTray {
     if ($script:LogPath -and (Test-Path -LiteralPath $script:LogPath -PathType Leaf)) {
         try {
@@ -7145,6 +7155,7 @@ function Exit-TrayForRestart {
     Write-LocalLogWarning 'Restarting for an update: exiting the tray so the installed script can be replaced.'
     [System.Windows.Forms.Application]::Exit()
 }
+# ===== src/90-modes.ps1 =====
 
 if ($isCloudLogFlushMode) {
     try {
