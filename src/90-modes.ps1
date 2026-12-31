@@ -127,13 +127,13 @@ elseif ($isSyncMode) {
         if (-not $SourcePath -or -not $SourcePath.Trim()) {
             throw 'Missing required parameter: SourcePath.'
         }
-        if ($BucketUri -notmatch '^gs://[^/]+(/.*)?$') {
+        if (-not (Test-BucketUri -BucketUri $BucketUri)) {
             throw "Invalid BucketUri '$BucketUri'. Use a Cloud Storage URI like gs://langhar-tally-backup or gs://langhar-tally-backup/folder."
         }
         if ($StableMinutes -lt 0 -or $StableMinutes -gt 1440) {
             throw "StableMinutes must be between 0 and 1440 (got $StableMinutes)."
         }
-        if ($GcpProjectId -and $GcpProjectId.Trim() -and $GcpProjectId.Trim() -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]*$') {
+        if ($GcpProjectId -and $GcpProjectId.Trim() -and -not (Test-GcpProjectId -GcpProjectId $GcpProjectId)) {
             throw "Invalid GcpProjectId '$GcpProjectId'. Use a Google Cloud project ID like my-project-123."
         }
 
@@ -512,10 +512,6 @@ elseif ($isSyncMode) {
         # Save state after a successful upload so a later failure does not
         # trigger a re-upload on the next run. State failures are warnings only.
         try {
-            $stateDirectory = Split-Path -Parent $script:StatePath
-            if ($stateDirectory -and -not (Test-Path -LiteralPath $stateDirectory)) {
-                New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
-            }
             $stateTimestampUtc = [DateTime]::UtcNow.ToString('o')
             $newState = [ordered]@{
                 Layout            = 'mirror'
@@ -527,17 +523,7 @@ elseif ($isSyncMode) {
                 CompletedUtc      = $stateTimestampUtc
                 VerifiedUtc       = $stateTimestampUtc
             } | ConvertTo-Json
-            $stateTempPath = '{0}.tmp' -f $script:StatePath
-            try {
-                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-                [System.IO.File]::WriteAllText($stateTempPath, $newState, $utf8NoBom)
-                Move-Item -LiteralPath $stateTempPath -Destination $script:StatePath -Force
-            }
-            finally {
-                if (Test-Path -LiteralPath $stateTempPath) {
-                    Remove-Item -LiteralPath $stateTempPath -Force -ErrorAction SilentlyContinue
-                }
-            }
+            Write-AtomicTextFile -Path $script:StatePath -Content $newState
         }
         catch {
             Write-Log ("WARNING: Could not save sync state '{0}': {1}" -f $script:StatePath, $_.Exception.Message)
@@ -744,7 +730,7 @@ elseif ($isTrayMode) {
         # First-run Setup is only for an unconfigured installation. Missing
         # credentials on a configured install keep the tray running in an error
         # state instead of blocking on the Setup dialog.
-        $configReady = $script:Config.SourcePath -and ($script:Config.BucketUri -match '^gs://[^/]+(/.*)?$') -and [bool](Get-CompanySegmentFromSourcePath -Path ([string]$script:Config.SourcePath))
+        $configReady = $script:Config.SourcePath -and (Test-BucketUri -BucketUri $script:Config.BucketUri) -and [bool](Get-CompanySegmentFromSourcePath -Path ([string]$script:Config.SourcePath))
         if (-not $configReady) {
             $firstRun = $true
             $setupResult = Show-SettingsDialog -Config $script:Config -FirstRun
@@ -871,7 +857,7 @@ elseif ($isTrayMode) {
             }
         })
 
-        $interval = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
+        $interval = Get-SyncIntervalMinutes
         if ($firstRun -and -not $runAfterSetup) {
             $script:NextRunAt = (Get-Date).AddMinutes($interval)
         }

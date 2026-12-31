@@ -29,14 +29,3 @@ __pycache__/
 .agents/skills/
 .claude/skills/
 skills-lock.json
-
-# DeepSeek Harness (DSH) local workspace state and one-off plugins
-.dsh/
-.dsh-*/
-
-# One-off DSH session cleanup helpers and their generated reports
-tools/_inspect-sessions.mjs
-tools/_scan-archive.mjs
-tools/_titles.mjs
-tools/_archived-cleanup-report.json
-tools/_archived-cleanup-diag.json

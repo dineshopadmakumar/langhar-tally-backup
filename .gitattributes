@@ -5,3 +5,6 @@
 *.ico binary
 *.png binary
 *.ttf binary
+
+# Generated from src/*.ps1 by tools/build.py; keep it out of diffs and language stats.
+Tally-Backup.ps1 linguist-generated=true

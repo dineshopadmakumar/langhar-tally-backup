@@ -1159,6 +1159,7 @@ function Show-SettingsDialog {
         $ui.FooterPanel = $footerPanel
         $ui.BodyPanel = $bodyPanel
         $ui.BodyLayout = $bodyLayout
+        $ui.BtnSave = $btnSave
         $script:SettingsUi = $ui
 
         # Start the metadata-server probe now (non-blocking) so the Save handler
@@ -1218,11 +1219,11 @@ function Show-SettingsDialog {
                 Show-SettingsWarning -Form $dialogForm -Message 'Enter the backup folder path.' -Focus $currentUi.TxtSource
                 return
             }
-            if ($bucketText -notmatch '^gs://[^/]+(/.*)?$') {
+            if (-not (Test-BucketUri -BucketUri $bucketText)) {
                 Show-SettingsWarning -Form $dialogForm -Message 'Enter a Cloud Storage URI like gs://langhar-tally-backup. The backup folder name is added as the company folder automatically.' -Focus $currentUi.TxtBucket
                 return
             }
-            if ($projectIdText -and $projectIdText -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]*$') {
+            if (-not (Test-GcpProjectId -GcpProjectId $projectIdText)) {
                 Show-SettingsWarning -Form $dialogForm -Message 'Enter a Google Cloud project ID like my-project-123, or leave it blank to read it from the credentials.' -Focus $currentUi.TxtGcpProjectId
                 return
             }
@@ -1233,14 +1234,23 @@ function Show-SettingsDialog {
                     $credentialReady = [bool](Get-ConfiguredCredentialStatus -IgnoreConfig).Ready
                     if (-not $credentialReady -and $null -ne $script:MetadataProbeContext) {
                         # The probe started when the dialog opened is still in flight.
-                        # Wait briefly for it instead of blocking on a fresh probe.
+                        # Pump UI messages while waiting briefly instead of blocking
+                        # the UI thread; Save is disabled to prevent re-entry.
                         $waitUntil = (Get-Date).AddMilliseconds(1200)
-                        while ($null -ne $script:MetadataProbeContext -and (Get-Date) -lt $waitUntil) {
-                            Start-Sleep -Milliseconds 50
-                            $probeCompleted = $null
-                            try { $probeCompleted = Complete-MetadataServerProbe } catch { $probeCompleted = $null }
-                            if ($null -ne $probeCompleted) { break }
+                        if ($currentUi.BtnSave) { $currentUi.BtnSave.Enabled = $false }
+                        try {
+                            while ($null -ne $script:MetadataProbeContext -and (Get-Date) -lt $waitUntil -and -not $dialogForm.IsDisposed) {
+                                [System.Windows.Forms.Application]::DoEvents()
+                                Start-Sleep -Milliseconds 50
+                                $probeCompleted = $null
+                                try { $probeCompleted = Complete-MetadataServerProbe } catch { $probeCompleted = $null }
+                                if ($null -ne $probeCompleted) { break }
+                            }
                         }
+                        finally {
+                            if ($currentUi.BtnSave -and -not $currentUi.BtnSave.IsDisposed) { $currentUi.BtnSave.Enabled = $true }
+                        }
+                        if ($dialogForm.IsDisposed) { return }
                         $credentialReady = [bool](Get-ConfiguredCredentialStatus -IgnoreConfig).Ready
                     }
                 }
@@ -1543,6 +1553,14 @@ function Update-TrayUi {
     }
 }
 
+function Get-SyncIntervalMinutes {
+    $intervalMinutes = 15
+    if ($script:Config) {
+        $intervalMinutes = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
+    }
+    return $intervalMinutes
+}
+
 function Stop-SyncRun {
     param(
         [Parameter(Mandatory = $true)][string]$Detail,
@@ -1571,11 +1589,7 @@ function Stop-SyncRun {
     $script:LastRunAt = Get-Date
     $script:LastResultKind = $Kind
     $script:LastResultDetail = $Detail
-    $intervalMinutes = 15
-    if ($script:Config) {
-        $intervalMinutes = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
-    }
-    $script:NextRunAt = $script:LastRunAt.AddMinutes($intervalMinutes)
+    $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
     if ($LogMessage) {
         if ($Kind -eq 'error') {
             Write-LocalLogWarning $LogMessage
@@ -1606,7 +1620,7 @@ function Start-SyncRun {
         $script:LastRunAt = Get-Date
         $script:LastResultKind = 'error'
         $script:LastResultDetail = 'Tally-Backup.ps1 was not found.'
-        $script:NextRunAt = $script:LastRunAt.AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+        $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
         Update-TrayUi
         Show-FailureNotification -Message $script:LastResultDetail
         return
@@ -1624,9 +1638,6 @@ function Start-SyncRun {
         '-BucketUri', (ConvertTo-QuotedArgument ([string]$script:Config.BucketUri))
     )
     $credentialFile = ([string]$script:Config.ServiceAccountJson).Trim()
-    if ($credentialFile) {
-        $arguments += @('-ServiceAccountJson', (ConvertTo-QuotedArgument $credentialFile))
-    }
     $projectId = ([string]$script:Config.GcpProjectId).Trim()
     if ($projectId) {
         $arguments += @('-GcpProjectId', (ConvertTo-QuotedArgument $projectId))
@@ -1659,6 +1670,18 @@ function Start-SyncRun {
     # hidden console instead of flashing a new console window.
     $startInfo.CreateNoWindow = $false
     $startInfo.WorkingDirectory = $script:AppDir
+    if ($credentialFile) {
+        # Pass the credential path to the child through its environment instead
+        # of the command line so it is not visible in the process list. Fall back
+        # to the argument when the environment cannot be modified.
+        try {
+            $startInfo.EnvironmentVariables['GOOGLE_APPLICATION_CREDENTIALS'] = $credentialFile
+        }
+        catch {
+            $arguments += @('-ServiceAccountJson', (ConvertTo-QuotedArgument $credentialFile))
+            $startInfo.Arguments = ($arguments -join ' ')
+        }
+    }
 
     $script:LogOffset = Get-FileLength -Path $script:LogPath
     $script:SyncLaunchUtc = [DateTime]::UtcNow
@@ -1671,7 +1694,7 @@ function Start-SyncRun {
         $script:LastRunAt = Get-Date
         $script:LastResultKind = 'error'
         $script:LastResultDetail = 'Could not start PowerShell: ' + $_.Exception.Message
-        $script:NextRunAt = $script:LastRunAt.AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+        $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
         Update-TrayUi
         Show-FailureNotification -Message $script:LastResultDetail
     }
@@ -1680,10 +1703,7 @@ function Start-SyncRun {
 function Get-PendingRetryAt {
     param([Parameter(Mandatory = $true)][datetime]$From)
 
-    $intervalMinutes = 15
-    if ($script:Config) {
-        $intervalMinutes = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
-    }
+    $intervalMinutes = Get-SyncIntervalMinutes
     # Files were still changing: retry soon instead of waiting a full interval.
     $retryMinutes = [Math]::Min(2, $intervalMinutes)
     if ($retryMinutes -lt 1) { $retryMinutes = 1 }
@@ -1709,7 +1729,7 @@ function Complete-SyncRun {
     try { $process.Dispose() } catch { }
     $script:SyncProcess = $null
     $script:LastRunAt = Get-Date
-    $script:NextRunAt = $script:LastRunAt.AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+    $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
 
     $lines = @(Get-NewLogLines -Path $script:LogPath -Offset $script:LogOffset)
     $cleanLines = @(
@@ -1767,7 +1787,7 @@ function Complete-SyncRun {
         if ($resultStatus -eq 'error') {
             $detail = ([string]$resultMessage -replace '^ERROR:\s*', '').Trim()
             if (-not $detail) {
-                $errorLine = $cleanLines | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1
+                $errorLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^ERROR:'
                 if (-not $errorLine) {
                     $errorLine = $cleanLines | Select-Object -Last 1
                 }
@@ -1790,7 +1810,7 @@ function Complete-SyncRun {
                 $script:LastResultDetail = $resultMessage
             }
             else {
-                $completedLine = $cleanLines | Where-Object { $_ -match '^Sync completed:' } | Select-Object -Last 1
+                $completedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Sync completed:'
                 if ($completedLine) {
                     $script:LastResultDetail = [string]$completedLine
                 }
@@ -1808,7 +1828,7 @@ function Complete-SyncRun {
                 $script:LastResultDetail = $resultMessage
             }
             else {
-                $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+                $skippedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Skipped:'
                 if ($skippedLine) {
                     $script:LastResultDetail = [string]$skippedLine
                 }
@@ -1833,7 +1853,7 @@ function Complete-SyncRun {
     }
 
     if ($isErrorExit) {
-        $errorLine = $cleanLines | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1
+        $errorLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^ERROR:'
         if (-not $errorLine) {
             $errorLine = $cleanLines | Select-Object -Last 1
         }
@@ -1852,7 +1872,7 @@ function Complete-SyncRun {
     }
 
     if ($exitCode -eq 2 -or $exitCode -eq 3 -or $exitCode -eq 4) {
-        $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+        $skippedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Skipped:'
         if (-not $skippedLine) {
             if ($exitCode -eq 2) {
                 $skippedLine = 'Skipped: files are still changing; waiting for the backup to finish.'
@@ -1873,7 +1893,7 @@ function Complete-SyncRun {
         return
     }
 
-    $completedLine = $cleanLines | Where-Object { $_ -match '^Sync completed:' } | Select-Object -Last 1
+    $completedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Sync completed:'
     if ($completedLine) {
         $script:LastResultKind = 'ok'
         $script:LastResultDetail = [string]$completedLine
@@ -1882,7 +1902,7 @@ function Complete-SyncRun {
         return
     }
 
-    $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+    $skippedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Skipped:'
     if ($skippedLine) {
         $script:LastResultKind = 'skipped'
         $script:LastResultDetail = [string]$skippedLine
@@ -1919,7 +1939,7 @@ function Open-SettingsFromTray {
     $script:Config = $result.Config
     Clear-CredentialStatusCache
     $script:LastNotifiedFailure = $null
-    $script:NextRunAt = (Get-Date).AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+    $script:NextRunAt = (Get-Date).AddMinutes((Get-SyncIntervalMinutes))
     if ($result.RunNow) {
         Start-SyncRun
     }

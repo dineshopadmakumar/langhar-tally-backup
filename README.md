@@ -65,7 +65,9 @@ GitHub release for `v*` tags.
 
 ## Tests
 
-Pester tests for the pure helper functions in `Tally-Backup.ps1`:
+Pester tests for the helper functions in `Tally-Backup.ps1` (config, MD5 hash
+cache, upload planning, worker-script dependencies and cloud log buffering).
+The GitHub Actions workflow runs them on every installer build.
 
 ```powershell
 Invoke-Pester -Path .\tests
