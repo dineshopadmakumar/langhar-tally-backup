@@ -1,0 +1,7 @@
+# Keep LF line endings on every platform so src/*.ps1 and the generated
+# Tally-Backup.ps1 stay byte-identical (tools/build.py enforces LF and ASCII).
+* text=auto eol=lf
+
+*.ico binary
+*.png binary
+*.ttf binary
