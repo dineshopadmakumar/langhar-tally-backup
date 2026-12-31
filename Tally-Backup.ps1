@@ -59,8 +59,10 @@ launcher's fresh-install setup; clear the option in Settings to disable Windows 
 The sync never deletes local backup files.
 
 Bucket layout inside the bucket (default gs://langhar-tally-backup):
-  <company-name>/daily/<yyyy>/<MM>/<dd>/<yyyyMMdd-HHmmss>-<fingerprint>/
-  <company-name>/_logs/<yyyy>/<MM>/<dd>/<yyyyMMdd-HHmmss>-<pid>.log
+  <backup-folder>/daily/<yyyy-MM-dd>/<yyyyMMdd-HHmmss>-<fingerprint>/
+  <backup-folder>/_logs/<yyyy-MM-dd>/<yyyyMMdd-HHmmss>-<pid>.log
+  <backup-folder> is the folder structure below the source path (for example
+  FY 26-27), or the source folder's own name when files sit directly in it.
 
 Snapshots are never deleted automatically; manage their lifecycle on the bucket
 or company folder separately.
@@ -748,7 +750,7 @@ function Send-LogArchive {
         if ($null -eq $now) {
             $now = Get-Date
         }
-        $objectName = '{0}/{1}/{2}-{3}.log' -f $script:LogArchiveBasePrefix, $now.ToString('yyyy/MM/dd'), $now.ToString('yyyyMMdd-HHmmss'), $PID
+        $objectName = '{0}/{1}/{2}-{3}.log' -f $script:LogArchiveBasePrefix, $now.ToString('yyyy-MM-dd'), $now.ToString('yyyyMMdd-HHmmss'), $PID
         $encodedBucket = [Uri]::EscapeDataString($script:LogArchiveBucket)
         $encodedName = [Uri]::EscapeDataString($objectName)
         $uri = '{0}/b/{1}/o?uploadType=media&name={2}' -f $script:GcsUploadBase, $encodedBucket, $encodedName
@@ -3486,17 +3488,55 @@ if ($isSyncMode) {
         }
         $companyBucketUri = 'gs://{0}/{1}' -f $bucketName, $companyPrefix
 
+        $files = @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force)
+        if ($files.Count -eq 0) {
+            throw "No files were found in the backup source folder: $SourcePath"
+        }
+
+        # Preserve the folder structure below the source path (for example
+        # "FY 26-27") ahead of the daily/date/snapshot path instead of adding a
+        # separate company segment in front of it.
+        $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
+        $sourceLeaf = Split-Path -Leaf $sourceRoot
+        $backupEntries = @()
+        $uploadFolders = New-Object System.Collections.Generic.List[string]
+        foreach ($file in ($files | Sort-Object FullName)) {
+            $relativePath = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+            $lastSlash = $relativePath.LastIndexOf('/')
+            if ($lastSlash -ge 0) {
+                $folderPath = $relativePath.Substring(0, $lastSlash).Trim('/')
+                $fileName = $relativePath.Substring($lastSlash + 1)
+            }
+            else {
+                $folderPath = $sourceLeaf
+                $fileName = $relativePath
+            }
+            if ($bucketFolderPrefix) {
+                $folderPath = '{0}/{1}' -f $bucketFolderPrefix, $folderPath
+            }
+            $backupEntries += [pscustomobject]@{
+                File       = $file
+                FolderPath = $folderPath
+                FileName   = $fileName
+            }
+            if (-not $uploadFolders.Contains($folderPath)) {
+                [void]$uploadFolders.Add($folderPath)
+            }
+        }
+
+        $uploadRootPrefix = if ($uploadFolders.Count -eq 1) { $uploadFolders[0] } else { $companyPrefix }
+        $backupUriBase = 'gs://{0}/{1}' -f $bucketName, $uploadRootPrefix
+
         if (-not $NoLogArchive) {
-            $logArchiveTarget = Get-LogArchiveTarget -CompanySegment $companySegment -BackupBucket $bucketName -BackupCompanyPrefix $companyPrefix -LogBucketUri $LogBucketUri
+            $logSegment = $uploadRootPrefix
+            if ($bucketFolderPrefix -and $logSegment.StartsWith($bucketFolderPrefix + '/')) {
+                $logSegment = $logSegment.Substring($bucketFolderPrefix.Length + 1)
+            }
+            $logArchiveTarget = Get-LogArchiveTarget -CompanySegment $logSegment -BackupBucket $bucketName -BackupCompanyPrefix $uploadRootPrefix -LogBucketUri $LogBucketUri
             if ($logArchiveTarget) {
                 $script:LogArchiveBucket = $logArchiveTarget.Bucket
                 $script:LogArchiveBasePrefix = $logArchiveTarget.BasePrefix
             }
-        }
-
-        $files = @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force)
-        if ($files.Count -eq 0) {
-            throw "No files were found in the backup source folder: $SourcePath"
         }
 
         $cutoff = (Get-Date).AddMinutes(-$StableMinutes)
@@ -3510,31 +3550,31 @@ if ($isSyncMode) {
         $fingerprint = Get-BackupFingerprint -Files $files -RootPath $SourcePath
         if (Test-Path -LiteralPath $script:StatePath -PathType Leaf) {
             $state = Get-Content -LiteralPath $script:StatePath -Raw | ConvertFrom-Json
-            if ($state.Fingerprint -eq $fingerprint -and [string]$state.CompanyName -eq $companySegment) {
+            $stateHasNewLayout = ([string]$state.SnapshotUri) -match '/daily/\d{4}-\d{2}-\d{2}/[^/]+$'
+            if ($state.Fingerprint -eq $fingerprint -and [string]$state.CompanyName -eq $companySegment -and $stateHasNewLayout) {
                 Write-Log 'Skipped: this backup snapshot was already uploaded.'
                 try { Complete-CloudLogging } catch { }
                 exit 0
             }
         }
 
-        Write-Log ("Syncing company '{0}' to {1}." -f $companySegment, $companyBucketUri)
+        Write-Log ("Syncing backup folder(s) '{0}' to {1}." -f (@($uploadFolders) -join "', '"), $backupUriBase)
 
         $now = Get-Date
         $snapshotName = '{0}-{1}' -f $now.ToString('yyyyMMdd-HHmmss'), $fingerprint.Substring(0, 12)
-        $dailyPrefix = '{0}/daily/{1}/{2}' -f $companyPrefix, $now.ToString('yyyy/MM/dd'), $snapshotName
-        $dailyUri = 'gs://{0}/{1}' -f $bucketName, $dailyPrefix
+        $snapshotLeaf = 'daily/{0}/{1}' -f $now.ToString('yyyy-MM-dd'), $snapshotName
+        $dailyUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}/{2}' -f $bucketName, $_, $snapshotLeaf })
+        $dailyUri = $dailyUris[0]
 
         if ($DryRun) {
-            Write-Log ("DRY-RUN: would upload {0} file(s) from '{1}' to '{2}' and write _SUCCESS.json." -f $files.Count, $SourcePath, $dailyUri)
+            Write-Log ("DRY-RUN: would upload {0} file(s) from '{1}' to '{2}' and write _SUCCESS.json." -f $files.Count, $SourcePath, ($dailyUris -join ', '))
         }
         else {
-            Write-Log ("Uploading {0} file(s) from '{1}' to '{2}'." -f $files.Count, $SourcePath, $dailyUri)
+            Write-Log ("Uploading {0} file(s) from '{1}' to '{2}'." -f $files.Count, $SourcePath, ($dailyUris -join ', '))
 
-            $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
-            foreach ($file in ($files | Sort-Object FullName)) {
-                $relativePath = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
-                $objectName = '{0}/{1}' -f $dailyPrefix, $relativePath
-                Send-GcsFile -Bucket $bucketName -ObjectName $objectName -FilePath $file.FullName -Length ([long]$file.Length)
+            foreach ($entry in $backupEntries) {
+                $objectName = '{0}/{1}/{2}' -f $entry.FolderPath, $snapshotLeaf, $entry.FileName
+                Send-GcsFile -Bucket $bucketName -ObjectName $objectName -FilePath $entry.File.FullName -Length ([long]$entry.File.Length)
             }
 
             $filesAfterUpload = @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force)
@@ -3553,7 +3593,9 @@ if ($isSyncMode) {
 
             try {
                 $markerLength = [long](Get-Item -LiteralPath $markerPath).Length
-                Send-GcsFile -Bucket $bucketName -ObjectName ("$dailyPrefix/_SUCCESS.json") -FilePath $markerPath -Length $markerLength
+                foreach ($folder in $uploadFolders) {
+                    Send-GcsFile -Bucket $bucketName -ObjectName ("{0}/{1}/_SUCCESS.json" -f $folder, $snapshotLeaf) -FilePath $markerPath -Length $markerLength
+                }
             }
             catch {
                 throw "Backup data uploaded, but the completion marker upload failed: $($_.Exception.Message)"
