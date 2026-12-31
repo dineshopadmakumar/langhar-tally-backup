@@ -76,7 +76,9 @@ function Add-CloudLogBufferEntry {
         $Fields = $null
     )
 
-    if (-not $script:CloudLogBuffer -or $script:CloudLogFlushed) {
+    # Check for $null rather than truthiness: an empty ArrayList is falsy in
+    # PowerShell, which would reject the very first buffered entry.
+    if ($null -eq $script:CloudLogBuffer -or $script:CloudLogFlushed) {
         return
     }
     $resolvedSeverity = ''
@@ -294,6 +296,7 @@ function Send-CloudLogEntries {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le 0) {
                 throw 'Cloud Logging request failed: cloud logging flush budget exhausted before token refresh.'
             }
+            Write-Log ('Cloud Logging request returned HTTP 401; refreshing the access token and retrying ({0} entry/entries).' -f $Entries.Count)
             $forceRefresh = $true
             continue
         }
@@ -302,6 +305,7 @@ function Send-CloudLogEntries {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le $retryDelaySec) {
                 throw ('Cloud Logging request failed (HTTP {0}): {1} (cloud logging flush budget exhausted before retry)' -f $errorInfo.StatusCode, $errorInfo.Message)
             }
+            Write-Log ('Cloud Logging request failed (HTTP {0}): {1}; retrying in {2:N1} second(s).' -f $errorInfo.StatusCode, $errorInfo.Message, $retryDelaySec)
             Start-Sleep -Seconds $retryDelaySec
             continue
         }
@@ -333,14 +337,22 @@ function Invoke-CloudLoggingFlush {
         if ($script:CloudLoggingProjectId) {
             try {
                 $batchSize = 500
+                $sentCount = 0
+                $budgetExhausted = $false
+                Write-Log ('Cloud Logging push started: sending {0} entry/entries to project {1}.' -f $entryList.Count, $script:CloudLoggingProjectId)
                 for ($start = 0; $start -lt $entryList.Count; $start += $batchSize) {
                     if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $effectiveDeadline) -le 0) {
                         Write-Log ('WARNING: Cloud Logging write skipped: cloud logging flush budget of {0} second(s) exhausted.' -f $script:CloudLogFlushBudgetSeconds)
+                        $budgetExhausted = $true
                         break
                     }
                     $end = [Math]::Min($start + $batchSize - 1, $entryList.Count - 1)
                     $batch = @($entryList[$start..$end])
                     Send-CloudLogEntries -ProjectId $script:CloudLoggingProjectId -Entries $batch -TimeoutSec $script:CloudLoggingBatchTimeoutSec -DeadlineUtc $effectiveDeadline
+                    $sentCount += $batch.Count
+                }
+                if (-not $budgetExhausted -and $sentCount -gt 0) {
+                    Write-Log ('Cloud Logging wrote {0} of {1} entries to project {2}.' -f $sentCount, $entryList.Count, $script:CloudLoggingProjectId)
                 }
             }
             catch {
@@ -357,6 +369,7 @@ function Start-CloudLoggingFlushProcess {
     param([Parameter(Mandatory = $true)][object[]]$Entries)
 
     if (-not $script:CloudLoggingProjectId) {
+        Write-LocalLogWarning 'Cloud Logging skipped: no Google Cloud project ID was found. Set the project ID in Settings or pass -GcpProjectId.'
         return
     }
     if ($null -eq $script:Credential) {
@@ -420,7 +433,15 @@ function Start-CloudLoggingFlushProcess {
         $startInfo.RedirectStandardError = $true
         $workerProcess = [System.Diagnostics.Process]::Start($startInfo)
         if ($workerProcess) {
+            $workerPid = 0
+            try { $workerPid = $workerProcess.Id } catch { }
             try { $workerProcess.Dispose() } catch { }
+            if ($workerPid -gt 0) {
+                Write-Log ('Cloud Logging push scheduled: {0} entry/entries to project {1} (worker pid {2}).' -f @($Entries).Count, $script:CloudLoggingProjectId, $workerPid)
+            }
+            else {
+                Write-Log ('Cloud Logging push scheduled: {0} entry/entries to project {1}.' -f @($Entries).Count, $script:CloudLoggingProjectId)
+            }
         }
     }
     catch {
@@ -440,7 +461,7 @@ function Complete-CloudLogging {
     }
     $script:CloudLogFlushed = $true
     $entries = @()
-    if ($script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
+    if ($null -ne $script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
         $entries = @($script:CloudLogBuffer.ToArray())
     }
     if ($entries.Count -eq 0) {

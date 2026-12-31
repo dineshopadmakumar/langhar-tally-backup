@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Build Tally-Backup.ps1 from the modular sources in src/.
 
-The shipped app is a single script (Tally-Backup.ps1): the launcher copies it
-into %LOCALAPPDATA%\\Programs\\Tally Backup, registers it for startup, and spawns
-it for the tray app, sync child and cloud-log flush worker. This script
-concatenates the numbered sources in src/ into that single file, so the source
-can stay modular without changing the runtime or deployment contract.
+The shipped app is a single script (Tally-Backup.ps1): the Windows installer
+(tools/build-installer.py) packages it with the runtime assets and installs it
+into %LOCALAPPDATA%\\Programs\\Tally Backup, where it runs as the tray app, sync
+child and cloud-log flush worker. This script concatenates the numbered sources
+in src/ into that single file, so the source can stay modular without changing
+the runtime or deployment contract.
 
 Source files are concatenated in filename order and must stay ASCII with LF
 line endings (Windows PowerShell 5.1 misreads non-ASCII .ps1 files without a

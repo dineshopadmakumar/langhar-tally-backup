@@ -1,26 +1,18 @@
 <#
 .SYNOPSIS
-Installs and runs the Tally Backup tray app that backs up Tally folders to Google Cloud Storage.
+Runs the Tally Backup tray app that backs up Tally folders to Google Cloud Storage.
 
 .DESCRIPTION
-This single script contains the launcher/installer, the notification-area tray app and
-settings UI, and the Google Cloud Storage sync engine.
+This script is the Tally Backup runtime: the notification-area tray app and settings
+UI, and the Google Cloud Storage sync engine. It is installed by the Tally Backup
+Windows installer (Tally-Backup-Setup-<version>.exe), which copies this script and the
+runtime assets into %LOCALAPPDATA%\Programs\Tally Backup, creates the Start Menu
+shortcut "Tally Backup", registers the app in Windows Settings > Apps, and can remove
+everything again. To update, run the new installer; settings, logs, and sync state in
+the install folder are preserved. There is no self-installing launcher mode.
 
 Modes:
-  Launcher (default)
-    Running this script from any folder other than the install folder stops a running
-    tray (asking it to exit so it restarts with the new version), atomically swaps the
-    installed Tally-Backup.ps1 in %LOCALAPPDATA%\Programs\Tally Backup (temp file +
-    move), copies assets\ the same way, writes sync-tally-backups.config.json when
-    missing, creates the Start Menu shortcut "Tally Backup", updates the HKCU Run value
-    "LangharTallyBackup" only when the installation is configured (cancelling first-run
-    Setup leaves no startup entry), and starts the installed script hidden in tray mode
-    (-Tray). To update, run this script again from the folder containing the new version;
-    settings, logs, and sync state in the install folder are preserved. If the running
-    tray does not exit on the restart request (for example an older version), the
-    launcher stops and asks you to exit the tray first. There is no separate installer.
-
-  Tray (-Tray)
+  Tray (default, -Tray)
     Shows the notification-area icon and settings dialog, runs scheduled syncs, shows
     failure notifications, tails the log, and manages startup registration. The menu
     and tooltip show the app version. First-run Setup opens only when the installation
@@ -28,7 +20,7 @@ Modes:
     instead of blocking on Setup. A running sync can be cancelled from the menu, and a
     sync child that exceeds the 240-minute watchdog is terminated and reported as an
     error. A pending run (files still changing) is retried within two minutes instead
-    of waiting the full sync interval. Internal switch used by the launcher.
+    of waiting the full sync interval.
 
   Sync (-Sync)
     Uploads a completed backup folder to GCS by mirroring the source folder structure
@@ -43,9 +35,17 @@ Modes:
     2 = pending (files still changing), 3 = unchanged (already uploaded), 4 = another
     sync is running.
 
-Launcher examples:
+Installation (Windows installer)
+  Run Tally-Backup-Setup-<version>.exe (built with tools/build-installer.py from
+  installer/Tally-Backup.iss). The installer stops a running tray, installs the app
+  files, creates the Start Menu shortcut, and starts the tray again. Uninstall it from
+  Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
+  HKCU Run value "LangharTallyBackup", and asks whether to delete settings, logs and
+  sync state. Backup folders on disk and objects in Cloud Storage are never touched.
+
+Tray examples:
   .\Tally-Backup.ps1
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\Tally-Backup.ps1
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
 
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
@@ -69,11 +69,11 @@ When a credentials file is used, sync logs a warning (it does not fail) if accou
 other than the current user, SYSTEM or Administrators can read that file.
 
 Settings are stored in sync-tally-backups.config.json next to this script (override with
--ConfigPath in launcher/tray mode). Logs use sync-tally-backups.log (rotated to
+-ConfigPath in tray mode). Logs use sync-tally-backups.log (rotated to
 sync-tally-backups.log.old when it reaches 5 MB) and state uses
 sync-tally-backups.state.json. Local MD5 hashes use
 sync-tally-backups.hashcache.json next to the state file (override with
--HashCachePath). New configs default StartWithWindows to true, matching the launcher's
+-HashCachePath). New configs default StartWithWindows to true, matching the installer's
 fresh-install setup; clear the option in Settings to disable Windows startup.
 The sync never deletes local backup files.
 
@@ -133,7 +133,8 @@ Source layout
   This installed script is generated from the numbered sources in src\ by
   tools\build.py. Edit the files under src\ and rebuild (python3 tools/build.py);
   python3 tools/build.py --check verifies that Tally-Backup.ps1 matches them.
-  Do not edit Tally-Backup.ps1 directly.
+  Do not edit Tally-Backup.ps1 directly. The Windows installer is built from
+  installer\Tally-Backup.iss by python3 tools/build-installer.py (requires Inno Setup 6).
 #>
 
 [CmdletBinding(PositionalBinding = $false)]
@@ -269,6 +270,10 @@ if (-not $isSyncMode -and -not $isTrayMode) {
             break
         }
     }
+}
+# No -Sync or sync parameters selects the tray app (the default mode).
+if (-not $isSyncMode -and -not $isTrayMode) {
+    $isTrayMode = $true
 }
 if ($isSyncMode -and $isTrayMode) {
     try {

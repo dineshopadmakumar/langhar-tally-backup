@@ -6,9 +6,15 @@ sync-tally-backups.*.hashcache.json
 sync-tally-backups.*.corrupt
 sync-tally-backups.log*
 
+# The default config template shipped by the Windows installer is not runtime state
+!installer/sync-tally-backups.config.json
+
 # Google Cloud service-account / credentials JSON files
 service-account*.json
 *-service-account.json
+
+# Built Windows installer output (tools/build-installer.py)
+dist/
 
 # Temporary files and editor/OS noise
 *.tmp

@@ -1,0 +1,11 @@
+{
+  "SourcePath": "",
+  "BucketUri": "gs://langhar-tally-backup",
+  "ServiceAccountJson": "",
+  "GcpProjectId": "",
+  "CloudLoggingEnabled": true,
+  "StableMinutes": 5,
+  "SyncIntervalMinutes": 15,
+  "StartWithWindows": true,
+  "ShowNotifications": true
+}

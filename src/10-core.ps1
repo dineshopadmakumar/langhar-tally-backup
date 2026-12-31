@@ -52,43 +52,6 @@ function Get-PowerShellExecutable {
     return $exeName
 }
 
-function Show-LauncherError {
-    param([Parameter(Mandatory = $true)][string]$Message)
-
-    try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        [void][System.Windows.Forms.MessageBox]::Show(
-            $Message,
-            'Tally Backup',
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Error)
-    }
-    catch {
-        try {
-            [Console]::Error.WriteLine($Message)
-        }
-        catch { }
-    }
-}
-
-function Write-LauncherLog {
-    param(
-        [Parameter(Mandatory = $true)][string]$LogPath,
-        [Parameter(Mandatory = $true)][string]$Message
-    )
-
-    try {
-        $directory = Split-Path -Parent $LogPath
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
-        $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::AppendAllText($LogPath, ('{0} {1}{2}' -f $timestamp, $Message, [System.Environment]::NewLine), $utf8NoBom)
-    }
-    catch { }
-}
-
 function Get-DefaultConfig {
     return [pscustomobject]@{
         SourcePath          = ''
@@ -207,29 +170,13 @@ function Save-Config {
     }
 }
 
-function Write-DefaultConfig {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        return
-    }
-    Save-Config -Config (Get-DefaultConfig) -Path $Path
-}
-
-function Get-ConfigStartWithWindows {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    $config = Read-ConfigFromPath -Path $Path
-    return [bool]$config.StartWithWindows
-}
-
 function Get-StartupCommand {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
         [string]$ConfigPath = ''
     )
 
-    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}"' -f (Get-PowerShellExecutable), $ScriptPath
+    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
     if ($ConfigPath -and $ConfigPath.Trim()) {
         $command += ' -ConfigPath {0}' -f (ConvertTo-QuotedArgument $ConfigPath.Trim())
     }
@@ -254,191 +201,6 @@ function Set-StartupRegistration {
     else {
         Remove-ItemProperty -Path $runKeyPath -Name $valueName -ErrorAction SilentlyContinue
     }
-}
-
-function Test-ConfigConfigured {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    $config = Read-ConfigFromPath -Path $Path
-    if (-not $config.SourcePath -or -not ([string]$config.SourcePath).Trim()) {
-        return $false
-    }
-    if (-not ([string]$config.BucketUri -match '^gs://[^/]+(/.*)?$')) {
-        return $false
-    }
-    if (-not (Get-CompanySegmentFromSourcePath -Path ([string]$config.SourcePath))) {
-        return $false
-    }
-    return $true
-}
-
-function Copy-FileAtomic {
-    param(
-        [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$DestinationPath
-    )
-
-    $directory = Split-Path -Parent $DestinationPath
-    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
-    $tempPath = '{0}.{1}.tmp' -f $DestinationPath, [guid]::NewGuid().ToString('N')
-    try {
-        Copy-Item -LiteralPath $SourcePath -Destination $tempPath -Force -ErrorAction Stop
-        Move-Item -LiteralPath $tempPath -Destination $DestinationPath -Force -ErrorAction Stop
-    }
-    finally {
-        if (Test-Path -LiteralPath $tempPath) {
-            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-function Test-TrayProcessRunning {
-    $mutex = $null
-    try {
-        $mutex = [System.Threading.Mutex]::OpenExisting($script:TrayMutexName)
-        return $true
-    }
-    catch [System.Threading.WaitHandleCannotBeOpenedException] {
-        return $false
-    }
-    catch {
-        # The mutex exists but could not be opened; assume a tray is running.
-        return $true
-    }
-    finally {
-        if ($mutex) {
-            try { $mutex.Dispose() } catch { }
-        }
-    }
-}
-
-function Request-TrayRestart {
-    param([int]$WaitSeconds = 15)
-
-    # Ask a running tray to exit so the installed script can be swapped and the
-    # new version started. Returns $true when no tray is running afterwards.
-    $signal = $null
-    try {
-        $createdNew = $false
-        try {
-            $signal = [System.Threading.EventWaitHandle]::OpenExisting($script:TrayRestartEventName)
-        }
-        catch {
-            $signal = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset, $script:TrayRestartEventName, [ref]$createdNew)
-        }
-        [void]$signal.Set()
-    }
-    catch {
-        return (-not (Test-TrayProcessRunning))
-    }
-    finally {
-        if ($signal) {
-            try { $signal.Dispose() } catch { }
-        }
-    }
-
-    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $WaitSeconds))
-    while ((Get-Date) -lt $deadline) {
-        if (-not (Test-TrayProcessRunning)) {
-            return $true
-        }
-        Start-Sleep -Milliseconds 200
-    }
-    return (-not (Test-TrayProcessRunning))
-}
-
-function Test-SyncLockHeld {
-    foreach ($mutexName in @($script:SyncMutexNames)) {
-        $candidate = $null
-        try {
-            $candidate = [System.Threading.Mutex]::OpenExisting($mutexName)
-        }
-        catch [System.Threading.WaitHandleCannotBeOpenedException] {
-            continue
-        }
-        catch {
-            # The mutex exists but this account cannot open it (for example a
-            # Global mutex created by an elevated process). That says nothing
-            # about the other names: a standard user's sync locks the Local
-            # mutex because creating the Global one already failed, so keep
-            # probing instead of reporting the lock as held.
-            continue
-        }
-        try {
-            $acquired = $false
-            try {
-                $acquired = $candidate.WaitOne(0)
-            }
-            catch [System.Threading.AbandonedMutexException] {
-                $acquired = $true
-            }
-            if (-not $acquired) {
-                return $true
-            }
-            try { $candidate.ReleaseMutex() } catch { }
-        }
-        finally {
-            try { $candidate.Dispose() } catch { }
-        }
-    }
-    return $false
-}
-
-function Remove-StaleSyncResult {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [string]$LogPath = ''
-    )
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return
-    }
-    if (Test-SyncLockHeld) {
-        $warningMessage = 'Skipped removing the previous sync result because a sync is still running.'
-        Write-Warning $warningMessage
-        if ($LogPath) {
-            Write-LauncherLog -LogPath $LogPath -Message ('WARN: ' + $warningMessage)
-        }
-        return
-    }
-    try {
-        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
-    }
-    catch {
-        $warningMessage = 'Could not remove stale sync result: ' + $_.Exception.Message
-        Write-Warning $warningMessage
-        if ($LogPath) {
-            Write-LauncherLog -LogPath $LogPath -Message ('WARN: ' + $warningMessage)
-        }
-    }
-}
-
-function New-Shortcut {
-    param(
-        [Parameter(Mandatory = $true)][string]$ShortcutPath,
-        [Parameter(Mandatory = $true)][string]$TargetPath,
-        [Parameter(Mandatory = $true)][string]$Arguments,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
-        [Parameter(Mandatory = $true)][string]$Description,
-        [string]$IconLocation = ''
-    )
-
-    $directory = Split-Path -Parent $ShortcutPath
-    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($ShortcutPath)
-    $shortcut.TargetPath = $TargetPath
-    $shortcut.Arguments = $Arguments
-    $shortcut.WorkingDirectory = $WorkingDirectory
-    $shortcut.Description = $Description
-    if ($IconLocation) {
-        $shortcut.IconLocation = $IconLocation
-    }
-    $shortcut.Save()
 }
 
 function Get-FullPath {
@@ -683,7 +445,9 @@ function Write-LocalLogWarning {
         Add-LocalLogLine -Line ('{0} WARN: {1}' -f $timestamp, $Message)
     }
     catch { }
-    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+    # Test the buffer for $null, not truthiness: an empty ArrayList is falsy, so
+    # the first entry could never be buffered.
+    if ($null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
         try {
             Add-CloudLogBufferEntry -Message $Message -Severity 'WARNING' -Event '' -Fields $null
         }
@@ -702,7 +466,7 @@ function Write-Log {
     $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
     Add-LocalLogLine -Line ('{0} {1}' -f $timestamp, $Message)
 
-    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+    if ($null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
         try {
             Add-CloudLogBufferEntry -Message $Message -Severity $Severity -Event $Event -Fields $Fields
         }

@@ -1,26 +1,18 @@
 <#
 .SYNOPSIS
-Installs and runs the Tally Backup tray app that backs up Tally folders to Google Cloud Storage.
+Runs the Tally Backup tray app that backs up Tally folders to Google Cloud Storage.
 
 .DESCRIPTION
-This single script contains the launcher/installer, the notification-area tray app and
-settings UI, and the Google Cloud Storage sync engine.
+This script is the Tally Backup runtime: the notification-area tray app and settings
+UI, and the Google Cloud Storage sync engine. It is installed by the Tally Backup
+Windows installer (Tally-Backup-Setup-<version>.exe), which copies this script and the
+runtime assets into %LOCALAPPDATA%\Programs\Tally Backup, creates the Start Menu
+shortcut "Tally Backup", registers the app in Windows Settings > Apps, and can remove
+everything again. To update, run the new installer; settings, logs, and sync state in
+the install folder are preserved. There is no self-installing launcher mode.
 
 Modes:
-  Launcher (default)
-    Running this script from any folder other than the install folder stops a running
-    tray (asking it to exit so it restarts with the new version), atomically swaps the
-    installed Tally-Backup.ps1 in %LOCALAPPDATA%\Programs\Tally Backup (temp file +
-    move), copies assets\ the same way, writes sync-tally-backups.config.json when
-    missing, creates the Start Menu shortcut "Tally Backup", updates the HKCU Run value
-    "LangharTallyBackup" only when the installation is configured (cancelling first-run
-    Setup leaves no startup entry), and starts the installed script hidden in tray mode
-    (-Tray). To update, run this script again from the folder containing the new version;
-    settings, logs, and sync state in the install folder are preserved. If the running
-    tray does not exit on the restart request (for example an older version), the
-    launcher stops and asks you to exit the tray first. There is no separate installer.
-
-  Tray (-Tray)
+  Tray (default, -Tray)
     Shows the notification-area icon and settings dialog, runs scheduled syncs, shows
     failure notifications, tails the log, and manages startup registration. The menu
     and tooltip show the app version. First-run Setup opens only when the installation
@@ -28,7 +20,7 @@ Modes:
     instead of blocking on Setup. A running sync can be cancelled from the menu, and a
     sync child that exceeds the 240-minute watchdog is terminated and reported as an
     error. A pending run (files still changing) is retried within two minutes instead
-    of waiting the full sync interval. Internal switch used by the launcher.
+    of waiting the full sync interval.
 
   Sync (-Sync)
     Uploads a completed backup folder to GCS by mirroring the source folder structure
@@ -43,9 +35,17 @@ Modes:
     2 = pending (files still changing), 3 = unchanged (already uploaded), 4 = another
     sync is running.
 
-Launcher examples:
+Installation (Windows installer)
+  Run Tally-Backup-Setup-<version>.exe (built with tools/build-installer.py from
+  installer/Tally-Backup.iss). The installer stops a running tray, installs the app
+  files, creates the Start Menu shortcut, and starts the tray again. Uninstall it from
+  Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
+  HKCU Run value "LangharTallyBackup", and asks whether to delete settings, logs and
+  sync state. Backup folders on disk and objects in Cloud Storage are never touched.
+
+Tray examples:
   .\Tally-Backup.ps1
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\Tally-Backup.ps1
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
 
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
@@ -69,11 +69,11 @@ When a credentials file is used, sync logs a warning (it does not fail) if accou
 other than the current user, SYSTEM or Administrators can read that file.
 
 Settings are stored in sync-tally-backups.config.json next to this script (override with
--ConfigPath in launcher/tray mode). Logs use sync-tally-backups.log (rotated to
+-ConfigPath in tray mode). Logs use sync-tally-backups.log (rotated to
 sync-tally-backups.log.old when it reaches 5 MB) and state uses
 sync-tally-backups.state.json. Local MD5 hashes use
 sync-tally-backups.hashcache.json next to the state file (override with
--HashCachePath). New configs default StartWithWindows to true, matching the launcher's
+-HashCachePath). New configs default StartWithWindows to true, matching the installer's
 fresh-install setup; clear the option in Settings to disable Windows startup.
 The sync never deletes local backup files.
 
@@ -133,7 +133,8 @@ Source layout
   This installed script is generated from the numbered sources in src\ by
   tools\build.py. Edit the files under src\ and rebuild (python3 tools/build.py);
   python3 tools/build.py --check verifies that Tally-Backup.ps1 matches them.
-  Do not edit Tally-Backup.ps1 directly.
+  Do not edit Tally-Backup.ps1 directly. The Windows installer is built from
+  installer\Tally-Backup.iss by python3 tools/build-installer.py (requires Inno Setup 6).
 #>
 
 [CmdletBinding(PositionalBinding = $false)]
@@ -270,6 +271,10 @@ if (-not $isSyncMode -and -not $isTrayMode) {
         }
     }
 }
+# No -Sync or sync parameters selects the tray app (the default mode).
+if (-not $isSyncMode -and -not $isTrayMode) {
+    $isTrayMode = $true
+}
 if ($isSyncMode -and $isTrayMode) {
     try {
         [Console]::Error.WriteLine('Use either -Tray or -Sync, not both.')
@@ -331,43 +336,6 @@ function Get-PowerShellExecutable {
         }
     }
     return $exeName
-}
-
-function Show-LauncherError {
-    param([Parameter(Mandatory = $true)][string]$Message)
-
-    try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        [void][System.Windows.Forms.MessageBox]::Show(
-            $Message,
-            'Tally Backup',
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Error)
-    }
-    catch {
-        try {
-            [Console]::Error.WriteLine($Message)
-        }
-        catch { }
-    }
-}
-
-function Write-LauncherLog {
-    param(
-        [Parameter(Mandatory = $true)][string]$LogPath,
-        [Parameter(Mandatory = $true)][string]$Message
-    )
-
-    try {
-        $directory = Split-Path -Parent $LogPath
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
-        $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::AppendAllText($LogPath, ('{0} {1}{2}' -f $timestamp, $Message, [System.Environment]::NewLine), $utf8NoBom)
-    }
-    catch { }
 }
 
 function Get-DefaultConfig {
@@ -488,29 +456,13 @@ function Save-Config {
     }
 }
 
-function Write-DefaultConfig {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        return
-    }
-    Save-Config -Config (Get-DefaultConfig) -Path $Path
-}
-
-function Get-ConfigStartWithWindows {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    $config = Read-ConfigFromPath -Path $Path
-    return [bool]$config.StartWithWindows
-}
-
 function Get-StartupCommand {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
         [string]$ConfigPath = ''
     )
 
-    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}"' -f (Get-PowerShellExecutable), $ScriptPath
+    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
     if ($ConfigPath -and $ConfigPath.Trim()) {
         $command += ' -ConfigPath {0}' -f (ConvertTo-QuotedArgument $ConfigPath.Trim())
     }
@@ -535,191 +487,6 @@ function Set-StartupRegistration {
     else {
         Remove-ItemProperty -Path $runKeyPath -Name $valueName -ErrorAction SilentlyContinue
     }
-}
-
-function Test-ConfigConfigured {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    $config = Read-ConfigFromPath -Path $Path
-    if (-not $config.SourcePath -or -not ([string]$config.SourcePath).Trim()) {
-        return $false
-    }
-    if (-not ([string]$config.BucketUri -match '^gs://[^/]+(/.*)?$')) {
-        return $false
-    }
-    if (-not (Get-CompanySegmentFromSourcePath -Path ([string]$config.SourcePath))) {
-        return $false
-    }
-    return $true
-}
-
-function Copy-FileAtomic {
-    param(
-        [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$DestinationPath
-    )
-
-    $directory = Split-Path -Parent $DestinationPath
-    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
-    $tempPath = '{0}.{1}.tmp' -f $DestinationPath, [guid]::NewGuid().ToString('N')
-    try {
-        Copy-Item -LiteralPath $SourcePath -Destination $tempPath -Force -ErrorAction Stop
-        Move-Item -LiteralPath $tempPath -Destination $DestinationPath -Force -ErrorAction Stop
-    }
-    finally {
-        if (Test-Path -LiteralPath $tempPath) {
-            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-function Test-TrayProcessRunning {
-    $mutex = $null
-    try {
-        $mutex = [System.Threading.Mutex]::OpenExisting($script:TrayMutexName)
-        return $true
-    }
-    catch [System.Threading.WaitHandleCannotBeOpenedException] {
-        return $false
-    }
-    catch {
-        # The mutex exists but could not be opened; assume a tray is running.
-        return $true
-    }
-    finally {
-        if ($mutex) {
-            try { $mutex.Dispose() } catch { }
-        }
-    }
-}
-
-function Request-TrayRestart {
-    param([int]$WaitSeconds = 15)
-
-    # Ask a running tray to exit so the installed script can be swapped and the
-    # new version started. Returns $true when no tray is running afterwards.
-    $signal = $null
-    try {
-        $createdNew = $false
-        try {
-            $signal = [System.Threading.EventWaitHandle]::OpenExisting($script:TrayRestartEventName)
-        }
-        catch {
-            $signal = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset, $script:TrayRestartEventName, [ref]$createdNew)
-        }
-        [void]$signal.Set()
-    }
-    catch {
-        return (-not (Test-TrayProcessRunning))
-    }
-    finally {
-        if ($signal) {
-            try { $signal.Dispose() } catch { }
-        }
-    }
-
-    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $WaitSeconds))
-    while ((Get-Date) -lt $deadline) {
-        if (-not (Test-TrayProcessRunning)) {
-            return $true
-        }
-        Start-Sleep -Milliseconds 200
-    }
-    return (-not (Test-TrayProcessRunning))
-}
-
-function Test-SyncLockHeld {
-    foreach ($mutexName in @($script:SyncMutexNames)) {
-        $candidate = $null
-        try {
-            $candidate = [System.Threading.Mutex]::OpenExisting($mutexName)
-        }
-        catch [System.Threading.WaitHandleCannotBeOpenedException] {
-            continue
-        }
-        catch {
-            # The mutex exists but this account cannot open it (for example a
-            # Global mutex created by an elevated process). That says nothing
-            # about the other names: a standard user's sync locks the Local
-            # mutex because creating the Global one already failed, so keep
-            # probing instead of reporting the lock as held.
-            continue
-        }
-        try {
-            $acquired = $false
-            try {
-                $acquired = $candidate.WaitOne(0)
-            }
-            catch [System.Threading.AbandonedMutexException] {
-                $acquired = $true
-            }
-            if (-not $acquired) {
-                return $true
-            }
-            try { $candidate.ReleaseMutex() } catch { }
-        }
-        finally {
-            try { $candidate.Dispose() } catch { }
-        }
-    }
-    return $false
-}
-
-function Remove-StaleSyncResult {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [string]$LogPath = ''
-    )
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return
-    }
-    if (Test-SyncLockHeld) {
-        $warningMessage = 'Skipped removing the previous sync result because a sync is still running.'
-        Write-Warning $warningMessage
-        if ($LogPath) {
-            Write-LauncherLog -LogPath $LogPath -Message ('WARN: ' + $warningMessage)
-        }
-        return
-    }
-    try {
-        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
-    }
-    catch {
-        $warningMessage = 'Could not remove stale sync result: ' + $_.Exception.Message
-        Write-Warning $warningMessage
-        if ($LogPath) {
-            Write-LauncherLog -LogPath $LogPath -Message ('WARN: ' + $warningMessage)
-        }
-    }
-}
-
-function New-Shortcut {
-    param(
-        [Parameter(Mandatory = $true)][string]$ShortcutPath,
-        [Parameter(Mandatory = $true)][string]$TargetPath,
-        [Parameter(Mandatory = $true)][string]$Arguments,
-        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
-        [Parameter(Mandatory = $true)][string]$Description,
-        [string]$IconLocation = ''
-    )
-
-    $directory = Split-Path -Parent $ShortcutPath
-    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($ShortcutPath)
-    $shortcut.TargetPath = $TargetPath
-    $shortcut.Arguments = $Arguments
-    $shortcut.WorkingDirectory = $WorkingDirectory
-    $shortcut.Description = $Description
-    if ($IconLocation) {
-        $shortcut.IconLocation = $IconLocation
-    }
-    $shortcut.Save()
 }
 
 function Get-FullPath {
@@ -964,7 +731,9 @@ function Write-LocalLogWarning {
         Add-LocalLogLine -Line ('{0} WARN: {1}' -f $timestamp, $Message)
     }
     catch { }
-    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+    # Test the buffer for $null, not truthiness: an empty ArrayList is falsy, so
+    # the first entry could never be buffered.
+    if ($null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
         try {
             Add-CloudLogBufferEntry -Message $Message -Severity 'WARNING' -Event '' -Fields $null
         }
@@ -983,7 +752,7 @@ function Write-Log {
     $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
     Add-LocalLogLine -Line ('{0} {1}' -f $timestamp, $Message)
 
-    if ($script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+    if ($null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
         try {
             Add-CloudLogBufferEntry -Message $Message -Severity $Severity -Event $Event -Fields $Fields
         }
@@ -4691,7 +4460,9 @@ function Add-CloudLogBufferEntry {
         $Fields = $null
     )
 
-    if (-not $script:CloudLogBuffer -or $script:CloudLogFlushed) {
+    # Check for $null rather than truthiness: an empty ArrayList is falsy in
+    # PowerShell, which would reject the very first buffered entry.
+    if ($null -eq $script:CloudLogBuffer -or $script:CloudLogFlushed) {
         return
     }
     $resolvedSeverity = ''
@@ -4909,6 +4680,7 @@ function Send-CloudLogEntries {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le 0) {
                 throw 'Cloud Logging request failed: cloud logging flush budget exhausted before token refresh.'
             }
+            Write-Log ('Cloud Logging request returned HTTP 401; refreshing the access token and retrying ({0} entry/entries).' -f $Entries.Count)
             $forceRefresh = $true
             continue
         }
@@ -4917,6 +4689,7 @@ function Send-CloudLogEntries {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le $retryDelaySec) {
                 throw ('Cloud Logging request failed (HTTP {0}): {1} (cloud logging flush budget exhausted before retry)' -f $errorInfo.StatusCode, $errorInfo.Message)
             }
+            Write-Log ('Cloud Logging request failed (HTTP {0}): {1}; retrying in {2:N1} second(s).' -f $errorInfo.StatusCode, $errorInfo.Message, $retryDelaySec)
             Start-Sleep -Seconds $retryDelaySec
             continue
         }
@@ -4948,14 +4721,22 @@ function Invoke-CloudLoggingFlush {
         if ($script:CloudLoggingProjectId) {
             try {
                 $batchSize = 500
+                $sentCount = 0
+                $budgetExhausted = $false
+                Write-Log ('Cloud Logging push started: sending {0} entry/entries to project {1}.' -f $entryList.Count, $script:CloudLoggingProjectId)
                 for ($start = 0; $start -lt $entryList.Count; $start += $batchSize) {
                     if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $effectiveDeadline) -le 0) {
                         Write-Log ('WARNING: Cloud Logging write skipped: cloud logging flush budget of {0} second(s) exhausted.' -f $script:CloudLogFlushBudgetSeconds)
+                        $budgetExhausted = $true
                         break
                     }
                     $end = [Math]::Min($start + $batchSize - 1, $entryList.Count - 1)
                     $batch = @($entryList[$start..$end])
                     Send-CloudLogEntries -ProjectId $script:CloudLoggingProjectId -Entries $batch -TimeoutSec $script:CloudLoggingBatchTimeoutSec -DeadlineUtc $effectiveDeadline
+                    $sentCount += $batch.Count
+                }
+                if (-not $budgetExhausted -and $sentCount -gt 0) {
+                    Write-Log ('Cloud Logging wrote {0} of {1} entries to project {2}.' -f $sentCount, $entryList.Count, $script:CloudLoggingProjectId)
                 }
             }
             catch {
@@ -4972,6 +4753,7 @@ function Start-CloudLoggingFlushProcess {
     param([Parameter(Mandatory = $true)][object[]]$Entries)
 
     if (-not $script:CloudLoggingProjectId) {
+        Write-LocalLogWarning 'Cloud Logging skipped: no Google Cloud project ID was found. Set the project ID in Settings or pass -GcpProjectId.'
         return
     }
     if ($null -eq $script:Credential) {
@@ -5035,7 +4817,15 @@ function Start-CloudLoggingFlushProcess {
         $startInfo.RedirectStandardError = $true
         $workerProcess = [System.Diagnostics.Process]::Start($startInfo)
         if ($workerProcess) {
+            $workerPid = 0
+            try { $workerPid = $workerProcess.Id } catch { }
             try { $workerProcess.Dispose() } catch { }
+            if ($workerPid -gt 0) {
+                Write-Log ('Cloud Logging push scheduled: {0} entry/entries to project {1} (worker pid {2}).' -f @($Entries).Count, $script:CloudLoggingProjectId, $workerPid)
+            }
+            else {
+                Write-Log ('Cloud Logging push scheduled: {0} entry/entries to project {1}.' -f @($Entries).Count, $script:CloudLoggingProjectId)
+            }
         }
     }
     catch {
@@ -5055,7 +4845,7 @@ function Complete-CloudLogging {
     }
     $script:CloudLogFlushed = $true
     $entries = @()
-    if ($script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
+    if ($null -ne $script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
         $entries = @($script:CloudLogBuffer.ToArray())
     }
     if ($entries.Count -eq 0) {
@@ -7851,7 +7641,7 @@ elseif ($isSyncMode) {
                 # Preserve the original failure if logging is unavailable.
             }
         }
-        if (-not $failureLogged -and $script:CloudLoggingProjectId -and $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+        if (-not $failureLogged -and $script:CloudLoggingProjectId -and $null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
             try {
                 Add-CloudLogBufferEntry -Message "ERROR: $message" -Severity 'ERROR' -Event 'sync_failed' -Fields $errorFields
             }
@@ -8195,205 +7985,4 @@ elseif ($isTrayMode) {
         try { $mutex.ReleaseMutex() } catch { }
         try { $mutex.Dispose() } catch { }
     }
-}
-else {
-    $sourceDir = $script:AppDir
-    $fullConfigPath = ''
-    if ($ConfigPath) {
-        $fullConfigPath = Get-FullPath -Path $ConfigPath
-    }
-
-    $installDir = ''
-    if ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Trim()) {
-        $installDir = Join-Path (Join-Path $env:LOCALAPPDATA.Trim() 'Programs') 'Tally Backup'
-    }
-
-    $isInstalledLocation = $false
-    if ($installDir) {
-        $normalizedSource = $sourceDir.TrimEnd([char[]]@('\', '/'))
-        $normalizedInstall = $installDir.TrimEnd([char[]]@('\', '/'))
-        $isInstalledLocation = [string]::Equals($normalizedSource, $normalizedInstall, [System.StringComparison]::OrdinalIgnoreCase)
-    }
-
-    $launcherPath = $script:ScriptPath
-    $trayScript = $script:ScriptPath
-    $installedConfig = ''
-    if ($installDir) {
-        try {
-            if (-not $isInstalledLocation) {
-                if (-not (Test-Path -LiteralPath $installDir)) {
-                    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-                }
-                $launcherLogPath = Join-Path $installDir 'sync-tally-backups.log'
-                # Stop a running tray before swapping the installed script so the
-                # old process never keeps running old code and no second tray is
-                # started just to exit on the single-instance mutex.
-                if (Test-TrayProcessRunning) {
-                    $trayStopped = Request-TrayRestart -WaitSeconds 15
-                    if (-not $trayStopped) {
-                        Show-LauncherError ('Tally Backup is already running. Right-click its tray icon, choose Exit, then run this script again to update.')
-                        exit 1
-                    }
-                }
-                $installedScriptPath = Join-Path $installDir 'Tally-Backup.ps1'
-                Copy-FileAtomic -SourcePath $script:ScriptPath -DestinationPath $installedScriptPath
-                Write-LauncherLog -LogPath $launcherLogPath -Message ('Installed Tally Backup v{0}.' -f $script:AppVersion)
-                # Only clear a leftover sync result when no sync process holds the
-                # single-sync lock; otherwise the tray may still be about to read it.
-                Remove-StaleSyncResult -Path (Join-Path $installDir 'sync-tally-backups.result.json') -LogPath $launcherLogPath
-
-                $sourceAssets = Join-Path $sourceDir 'assets'
-                $targetAssets = Join-Path $installDir 'assets'
-                # Runtime-only asset allowlist (do not ship docs or previews).
-                $assetAllowlist = @(
-                    'tally-backup.ico',
-                    'brand-mark.png',
-                    'tray\tray-error.ico',
-                    'tray\tray-idle.ico',
-                    'tray\tray-ok.ico',
-                    'tray\tray-paused.ico',
-                    'tray\tray-running.ico',
-                    'fonts\NexaTextPro-Regular.ttf',
-                    'fonts\NexaTextPro-Bold.ttf'
-                )
-                if (Test-Path -LiteralPath $sourceAssets -PathType Container) {
-                    try {
-                        if (-not (Test-Path -LiteralPath $targetAssets)) {
-                            New-Item -ItemType Directory -Path $targetAssets -Force | Out-Null
-                        }
-                        $assetsRoot = (Get-Item -LiteralPath $sourceAssets).FullName.TrimEnd([char[]]@('\', '/'))
-                        foreach ($relativeAsset in $assetAllowlist) {
-                            $sourceAssetPath = Join-Path $assetsRoot $relativeAsset
-                            if (-not (Test-Path -LiteralPath $sourceAssetPath -PathType Leaf)) {
-                                continue
-                            }
-                            try {
-                                $destinationPath = Join-Path $targetAssets $relativeAsset
-                                $destinationDir = Split-Path -Parent $destinationPath
-                                if ($destinationDir -and -not (Test-Path -LiteralPath $destinationDir)) {
-                                    New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
-                                }
-                                Copy-FileAtomic -SourcePath $sourceAssetPath -DestinationPath $destinationPath
-                            }
-                            catch {
-                                $warningMessage = ('Could not copy asset ''{0}'': {1}' -f $relativeAsset, $_.Exception.Message)
-                                Write-Warning $warningMessage
-                                Write-LauncherLog -LogPath $launcherLogPath -Message ('WARN: ' + $warningMessage)
-                            }
-                        }
-                        # Prune stale runtime asset files that are no longer shipped.
-                        $allowSet = @{}
-                        foreach ($allowedAsset in $assetAllowlist) {
-                            $allowSet[$allowedAsset.ToLowerInvariant()] = $true
-                        }
-                        Get-ChildItem -LiteralPath $targetAssets -Recurse -File -Force | ForEach-Object {
-                            $relativeInstalled = $_.FullName.Substring((Get-Item -LiteralPath $targetAssets).FullName.TrimEnd([char[]]@('\', '/')).Length).TrimStart([char[]]@('\', '/')).Replace('/', '\')
-                            if (-not $allowSet.ContainsKey($relativeInstalled.ToLowerInvariant())) {
-                                try {
-                                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
-                                }
-                                catch {
-                                    $warningMessage = ('Could not remove stale asset ''{0}'': {1}' -f $relativeInstalled, $_.Exception.Message)
-                                    Write-Warning $warningMessage
-                                    Write-LauncherLog -LogPath $launcherLogPath -Message ('WARN: ' + $warningMessage)
-                                }
-                            }
-                        }
-                    }
-                    catch {
-                        $warningMessage = 'Could not copy image assets: ' + $_.Exception.Message
-                        Write-Warning $warningMessage
-                        Write-LauncherLog -LogPath $launcherLogPath -Message ('WARN: ' + $warningMessage)
-                    }
-                }
-
-                $script:AppDir = $installDir
-                $script:AssetDir = Join-Path $script:AppDir 'assets'
-                $script:TrayAssetDir = Join-Path $script:AssetDir 'tray'
-                $script:AppIconPath = Join-Path $script:AssetDir 'tally-backup.ico'
-                $script:BrandMarkPath = Join-Path $script:AssetDir 'brand-mark.png'
-                $script:BrandFontRegularPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Regular.ttf'
-                $script:BrandFontBoldPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Bold.ttf'
-                $script:LogPath = Join-Path $script:AppDir 'sync-tally-backups.log'
-                $script:StatePath = Join-Path $script:AppDir 'sync-tally-backups.state.json'
-                $launcherPath = $installedScriptPath
-                $trayScript = $installedScriptPath
-            }
-
-            $installedConfig = Join-Path $installDir 'sync-tally-backups.config.json'
-            Write-DefaultConfig -Path $installedConfig
-
-            if (-not $isInstalledLocation) {
-                try {
-                    $startMenuDir = [Environment]::GetFolderPath('Programs')
-                    if ($startMenuDir) {
-                        $shortcutArguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $launcherPath
-                        $iconLocation = ''
-                        $iconPath = Join-Path $installDir 'assets\tally-backup.ico'
-                        if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
-                            $iconLocation = $iconPath + ',0'
-                        }
-                        New-Shortcut -ShortcutPath (Join-Path $startMenuDir 'Tally Backup.lnk') -TargetPath (Get-PowerShellExecutable) -Arguments $shortcutArguments -WorkingDirectory $installDir -Description 'Start Tally Backup in the notification area' -IconLocation $iconLocation
-                    }
-                }
-                catch { }
-            }
-
-            $activeConfigPath = $installedConfig
-            if ($fullConfigPath) {
-                $activeConfigPath = $fullConfigPath
-            }
-            $startupConfig = $installedConfig
-            if ($fullConfigPath -and (Test-Path -LiteralPath $fullConfigPath -PathType Leaf)) {
-                $startupConfig = $fullConfigPath
-            }
-            try {
-                # Only register logon startup once Tally Backup is configured, so
-                # cancelling first-run Setup does not leave an HKCU Run entry behind.
-                if (Test-ConfigConfigured -Path $startupConfig) {
-                    Set-StartupRegistration -ScriptPath $launcherPath -ConfigPath $activeConfigPath -Enabled (Get-ConfigStartWithWindows -Path $startupConfig)
-                }
-                else {
-                    Set-StartupRegistration -ScriptPath $launcherPath -ConfigPath $activeConfigPath -Enabled $false
-                }
-            }
-            catch { }
-        }
-        catch {
-            Show-LauncherError ('Could not set up Tally Backup: ' + $_.Exception.Message)
-            exit 1
-        }
-    }
-
-    $arguments = @(
-        '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-STA',
-        '-WindowStyle', 'Hidden',
-        '-File', (ConvertTo-QuotedArgument $trayScript),
-        '-Tray'
-    )
-
-    if ($fullConfigPath) {
-        $arguments += @('-ConfigPath', (ConvertTo-QuotedArgument $fullConfigPath))
-    }
-
-    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = Get-PowerShellExecutable
-    $startInfo.Arguments = ($arguments -join ' ')
-    $startInfo.WorkingDirectory = $script:AppDir
-    $startInfo.UseShellExecute = $false
-    # CREATE_NO_WINDOW gives the tray app a hidden console; child sync processes
-    # inherit it, so no console window flashes later.
-    $startInfo.CreateNoWindow = $true
-    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-
-    try {
-        [void][System.Diagnostics.Process]::Start($startInfo)
-    }
-    catch {
-        Show-LauncherError ('Could not start Tally Backup: ' + $_.Exception.Message)
-        exit 1
-    }
-    exit 0
 }
