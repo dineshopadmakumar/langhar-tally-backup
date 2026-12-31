@@ -187,6 +187,7 @@ def _ramp(width: int, fn, resolution: int = 256) -> Image.Image:
     return strip.resize((width, width), BILINEAR)
 
 
+@lru_cache(maxsize=None)
 def _badge_gradient(base: RGB, deep: RGB, width: int) -> Image.Image:
     """Diagonal base-to-deep gradient with a soft top-left bloom."""
     n = 96
@@ -272,6 +273,7 @@ def _glyph_mask(kind: str, width: int, scale: float, grow: float = 1.0) -> Image
     return mask
 
 
+@lru_cache(maxsize=None)
 def _badge_mask(width: int, scale: float, margin: float) -> Image.Image:
     mask = Image.new("L", (width, width), 0)
     ImageDraw.Draw(mask).rounded_rectangle(
@@ -287,6 +289,7 @@ def _badge_mask(width: int, scale: float, margin: float) -> Image.Image:
     return mask
 
 
+@lru_cache(maxsize=None)
 def _badge_coverage(size: int, margin: float) -> Image.Image:
     """Exact rounded-square coverage at output size, without filter ringing.
 
@@ -390,11 +393,9 @@ def render_badge(state: str, size: int, supersample: int = SUPERSAMPLE) -> Image
     coverage = _badge_coverage(size, margin)
     out_alpha = ImageChops.multiply(out.getchannel("A"), coverage)
     out.putalpha(out_alpha)
-    px = out.load()
-    for y in range(size):
-        for x in range(size):
-            if px[x, y][3] == 0:
-                px[x, y] = (0, 0, 0, 0)
+    # Zero out RGB wherever the final alpha is fully transparent.
+    clear_mask = out_alpha.point(lambda v: 255 if v == 0 else 0)
+    out = Image.composite(Image.new("RGBA", (size, size), (0, 0, 0, 0)), out, clear_mask)
     return out
 
 
@@ -612,14 +613,23 @@ def panel(
     """Draw a rounded panel with an optional soft shadow (dx, dy, blur, alpha)."""
     if shadow is not None:
         dx, dy, blur, alpha = shadow
-        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        ImageDraw.Draw(layer).rounded_rectangle(
-            (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy),
-            radius=radius,
-            fill=SHADOW_INK + (alpha,),
-        )
-        layer = layer.filter(ImageFilter.GaussianBlur(blur))
-        canvas.alpha_composite(layer)
+        # Render the blurred shadow only inside its padded bounding box instead
+        # of allocating a full-canvas layer.  Padding matches paste_with_shadow
+        # so the Gaussian blur sees the same transparent surroundings.
+        pad = int(math.ceil(blur * 3.0)) + 2
+        left = max(0, int(math.floor(min(box[0], box[0] + dx))) - pad)
+        top = max(0, int(math.floor(min(box[1], box[1] + dy))) - pad)
+        right = min(canvas.width, int(math.ceil(max(box[2], box[2] + dx))) + pad)
+        bottom = min(canvas.height, int(math.ceil(max(box[3], box[3] + dy))) + pad)
+        if right > left and bottom > top:
+            layer = Image.new("RGBA", (right - left, bottom - top), (0, 0, 0, 0))
+            ImageDraw.Draw(layer).rounded_rectangle(
+                (box[0] + dx - left, box[1] + dy - top, box[2] + dx - left, box[3] + dy - top),
+                radius=radius,
+                fill=SHADOW_INK + (alpha,),
+            )
+            layer = layer.filter(ImageFilter.GaussianBlur(blur))
+            canvas.alpha_composite(layer, (left, top))
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle(
         box,

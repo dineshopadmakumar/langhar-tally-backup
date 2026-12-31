@@ -177,6 +177,10 @@ $script:StatePath = $StatePath
 $script:LogMaxBytes = [long](5 * 1024 * 1024)
 $script:LogInitializedPath = ''
 $script:CloudLoggingActive = $true
+$script:UploadConcurrency = 4
+$script:SmallFileUploadThreshold = [long](8 * 1024 * 1024)
+$script:MetadataHttpClient = $null
+$script:MetadataProbeContext = $null
 
 $isSyncMode = [bool]$Sync
 $isTrayMode = [bool]$Tray
@@ -707,27 +711,233 @@ function Get-GcloudAdcPath {
     return ''
 }
 
-function Test-MetadataServerAvailable {
-    $checkedAt = $script:MetadataAvailableChecked
-    if ($checkedAt -and ((Get-Date) - $checkedAt).TotalSeconds -lt 60) {
-        return [bool]$script:MetadataAvailable
-    }
+function Register-TaskCleanup {
+    param(
+        [Parameter(Mandatory = $true)]$Task,
+        [AllowEmptyCollection()][System.IDisposable[]]$Resources = @()
+    )
 
+    try {
+        if (-not ('TallyBackup.TaskCleanupHelper' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Threading.Tasks;
+namespace TallyBackup {
+    public static class TaskCleanupHelper {
+        public static void ObserveAndDispose(Task task, IDisposable[] resources) {
+            Action<Task> cleanup = completed => {
+                try { var ignored = completed.Exception; } catch { }
+                try {
+                    if (!completed.IsFaulted && !completed.IsCanceled) {
+                        var resultProperty = completed.GetType().GetProperty("Result");
+                        if (resultProperty != null) {
+                            var result = resultProperty.GetValue(completed, null) as IDisposable;
+                            if (result != null) { try { result.Dispose(); } catch { } }
+                        }
+                    }
+                } catch { }
+                if (resources != null) {
+                    foreach (var resource in resources) {
+                        try { if (resource != null) resource.Dispose(); } catch { }
+                    }
+                }
+            };
+            if (task.IsCompleted) { cleanup(task); return; }
+            try { task.ContinueWith(cleanup, TaskContinuationOptions.ExecuteSynchronously); } catch { }
+        }
+    }
+}
+'@
+        }
+        [TallyBackup.TaskCleanupHelper]::ObserveAndDispose($Task, $Resources)
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-MetadataHttpClient {
+    if ($null -ne $script:MetadataHttpClient) {
+        return $script:MetadataHttpClient
+    }
+    try {
+        if (-not ('System.Net.Http.HttpClient' -as [type])) {
+            Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+        }
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+        $script:MetadataHttpClient = $client
+        return $client
+    }
+    catch {
+        return $null
+    }
+}
+
+function Start-MetadataServerProbe {
+    if ($null -ne $script:MetadataProbeContext) {
+        return
+    }
+    $client = Get-MetadataHttpClient
+    if ($null -eq $client) {
+        return
+    }
+    $request = $null
+    $cts = $null
+    try {
+        $uri = Get-MetadataServerTokenUri
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, [Uri]$uri)
+        [void]$request.Headers.TryAddWithoutValidation('Metadata-Flavor', 'Google')
+        $cts = New-Object System.Threading.CancellationTokenSource
+        $cts.CancelAfter([TimeSpan]::FromSeconds(3))
+        $task = $client.SendAsync($request, $cts.Token)
+        $script:MetadataProbeContext = [pscustomobject]@{
+            Task      = $task
+            Request   = $request
+            Cts       = $cts
+            StartedAt = Get-Date
+        }
+    }
+    catch {
+        if ($request) { try { $request.Dispose() } catch { } }
+        if ($cts) { try { $cts.Dispose() } catch { } }
+        $script:MetadataProbeContext = $null
+    }
+}
+
+function Complete-MetadataServerProbe {
+    $context = $script:MetadataProbeContext
+    if ($null -eq $context) {
+        return $null
+    }
+    $task = $context.Task
+    if ($null -eq $task -or -not $task.IsCompleted) {
+        return $null
+    }
     $available = $false
     try {
-        $null = Get-MetadataServerToken -TimeoutSec 3
-        $available = $true
+        if ($task.IsFaulted) {
+            try { $null = $task.Exception } catch { }
+            $available = $false
+        }
+        elseif ($task.IsCanceled) {
+            $available = $false
+        }
+        else {
+            $response = $task.Result
+            try {
+                if ($null -ne $response -and $response.IsSuccessStatusCode) {
+                    $bodyText = ''
+                    try {
+                        if ($null -ne $response.Content) {
+                            $readTask = $response.Content.ReadAsStringAsync()
+                            if ($readTask.IsCompleted) {
+                                $bodyText = [string]$readTask.GetAwaiter().GetResult()
+                            }
+                        }
+                    }
+                    catch {
+                        $bodyText = ''
+                    }
+                    if ($bodyText -and $bodyText.Trim()) {
+                        try {
+                            $parsed = $bodyText | ConvertFrom-Json -ErrorAction Stop
+                            if ($null -ne $parsed -and $parsed.PSObject.Properties['access_token'] -and $parsed.access_token) {
+                                $available = $true
+                            }
+                        }
+                        catch {
+                            $available = $false
+                        }
+                    }
+                }
+            }
+            finally {
+                if ($response) { try { $response.Dispose() } catch { } }
+            }
+        }
     }
     catch {
         $available = $false
+    }
+    finally {
+        if ($context.Request) { try { $context.Request.Dispose() } catch { } }
+        if ($context.Cts) { try { $context.Cts.Dispose() } catch { } }
+        $script:MetadataProbeContext = $null
     }
     $script:MetadataAvailable = $available
     $script:MetadataAvailableChecked = Get-Date
     return $available
 }
 
+function Test-MetadataServerAvailable {
+    param([switch]$Synchronous)
+
+    if ($Synchronous) {
+        $checkedAt = $script:MetadataAvailableChecked
+        if ($checkedAt -and ((Get-Date) - $checkedAt).TotalSeconds -lt 60) {
+            return [bool]$script:MetadataAvailable
+        }
+        $available = $false
+        try {
+            $null = Get-MetadataServerToken -TimeoutSec 3
+            $available = $true
+        }
+        catch {
+            $available = $false
+        }
+        $script:MetadataAvailable = $available
+        $script:MetadataAvailableChecked = Get-Date
+        return $available
+    }
+
+    if ($null -ne $script:MetadataProbeContext) {
+        $context = $script:MetadataProbeContext
+        if ($context.StartedAt -and ((Get-Date) - $context.StartedAt).TotalSeconds -gt 10) {
+            try { if ($context.Cts) { $context.Cts.Cancel() } } catch { }
+            $resources = New-Object System.Collections.Generic.List[System.IDisposable]
+            if ($context.Request) { [void]$resources.Add($context.Request) }
+            if ($context.Cts) { [void]$resources.Add($context.Cts) }
+            $registered = $false
+            if ($null -ne $context.Task) {
+                try { $registered = Register-TaskCleanup -Task $context.Task -Resources $resources.ToArray() } catch { $registered = $false }
+            }
+            if (-not $registered -and ($null -eq $context.Task -or $context.Task.IsCompleted)) {
+                try { if ($context.Request) { $context.Request.Dispose() } } catch { }
+                try { if ($context.Cts) { $context.Cts.Dispose() } } catch { }
+            }
+            $script:MetadataProbeContext = $null
+            $context = $null
+        }
+        else {
+            $completed = Complete-MetadataServerProbe
+            if ($null -ne $completed) {
+                return [bool]$completed
+            }
+            return [bool]$script:MetadataAvailable
+        }
+    }
+
+    $checkedAt = $script:MetadataAvailableChecked
+    if ($checkedAt -and ((Get-Date) - $checkedAt).TotalSeconds -lt 60) {
+        return [bool]$script:MetadataAvailable
+    }
+
+    Start-MetadataServerProbe
+    if ($null -ne $script:MetadataProbeContext) {
+        return [bool]$script:MetadataAvailable
+    }
+    $script:MetadataAvailable = $false
+    $script:MetadataAvailableChecked = Get-Date
+    return $false
+}
+
 function Get-ConfiguredCredentialStatus {
-    param([switch]$IgnoreConfig)
+    param(
+        [switch]$IgnoreConfig,
+        [switch]$Synchronous
+    )
 
     $explicitPath = ''
     if (-not $IgnoreConfig -and $script:Config) {
@@ -748,7 +958,7 @@ function Get-ConfiguredCredentialStatus {
     if ($adcPath) {
         return [pscustomobject]@{ Ready = $true; Source = 'adc'; Path = $adcPath }
     }
-    if (Test-MetadataServerAvailable) {
+    if (Test-MetadataServerAvailable -Synchronous:$Synchronous) {
         return [pscustomobject]@{ Ready = $true; Source = 'metadata'; Path = '' }
     }
     return [pscustomobject]@{ Ready = $false; Source = 'none'; Path = '' }
@@ -1088,7 +1298,60 @@ function Test-IsVolatileFilePath {
 function Get-BackupSourceFiles {
     param([Parameter(Mandatory = $true)][string]$SourcePath)
 
-    return @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force | Where-Object { -not (Test-IsVolatileFilePath -Path $_.FullName) } | Sort-Object FullName)
+    $results = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    $root = $SourcePath
+    try {
+        $root = (Resolve-Path -LiteralPath $SourcePath).Path
+    }
+    catch {
+        throw ("Failed to resolve backup source path '{0}': {1}" -f $SourcePath, $_.Exception.Message)
+    }
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $filePaths = @()
+        try {
+            $filePaths = @([System.IO.Directory]::EnumerateFiles($current))
+        }
+        catch {
+            throw ("Failed to enumerate files in backup folder '{0}': {1}" -f $current, $_.Exception.Message)
+        }
+        foreach ($filePath in $filePaths) {
+            if (Test-IsVolatileFilePath -Path $filePath) {
+                continue
+            }
+            try {
+                $fileInfo = [System.IO.FileInfo]::new($filePath)
+                $null = $fileInfo.Length
+            }
+            catch {
+                throw ("Failed to inspect backup file '{0}': {1}" -f $filePath, $_.Exception.Message)
+            }
+            [void]$results.Add($fileInfo)
+        }
+        $dirPaths = @()
+        try {
+            $dirPaths = @([System.IO.Directory]::EnumerateDirectories($current))
+        }
+        catch {
+            throw ("Failed to enumerate folders in backup folder '{0}': {1}" -f $current, $_.Exception.Message)
+        }
+        foreach ($dirPath in $dirPaths) {
+            $attributes = $null
+            try {
+                $attributes = [System.IO.File]::GetAttributes($dirPath)
+            }
+            catch {
+                throw ("Failed to inspect backup folder '{0}': {1}" -f $dirPath, $_.Exception.Message)
+            }
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                continue
+            }
+            $stack.Push($dirPath)
+        }
+    }
+    return @($results | Sort-Object FullName)
 }
 
 function Get-BackupFingerprint {
@@ -1638,6 +1901,12 @@ function Get-GcsHttpClient {
         }
     }
     catch { }
+    try {
+        if ([System.Net.ServicePointManager]::DefaultConnectionLimit -lt 8) {
+            [System.Net.ServicePointManager]::DefaultConnectionLimit = 8
+        }
+    }
+    catch { }
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
     $script:GcsHttpClient = $client
@@ -2049,7 +2318,7 @@ function Send-GcsFile {
     $encodedBucket = [Uri]::EscapeDataString($Bucket)
     $encodedName = [Uri]::EscapeDataString($ObjectName)
     $client = Get-GcsHttpClient
-    $smallFileThreshold = [long](8 * 1024 * 1024)
+    $smallFileThreshold = [long]$script:SmallFileUploadThreshold
 
     if ($Length -le $smallFileThreshold) {
         # Small files (including empty ones) use a single streamed media upload.
@@ -2350,6 +2619,359 @@ function Send-GcsFile {
         # continue the progress loop without counting it against the failure budget.
         continue
     }
+}
+
+function New-GcsSmallUploadContext {
+    param(
+        [Parameter(Mandatory = $true)][System.Net.Http.HttpClient]$Client,
+        [Parameter(Mandatory = $true)][string]$Bucket,
+        [Parameter(Mandatory = $true)][string]$ObjectName,
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Token,
+        [int]$TimeoutSec = 120
+    )
+
+    $request = $null
+    $content = $null
+    $fileStream = $null
+    $cts = $null
+    try {
+        $encodedBucket = [Uri]::EscapeDataString($Bucket)
+        $encodedName = [Uri]::EscapeDataString($ObjectName)
+        $mediaUri = '{0}/b/{1}/o?uploadType=media&name={2}' -f $script:GcsUploadBase, $encodedBucket, $encodedName
+        $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $actualLength = [long]$fileStream.Length
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$mediaUri)
+        [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $Token")
+        if ($actualLength -le 0) {
+            $fileStream.Dispose()
+            $fileStream = $null
+            $emptyBytes = [byte[]]@()
+            $content = [System.Net.Http.ByteArrayContent]::new($emptyBytes)
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
+            $content.Headers.ContentLength = [long]0
+        }
+        else {
+            $content = [System.Net.Http.StreamContent]::new($fileStream)
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
+            $content.Headers.ContentLength = [long]$actualLength
+        }
+        $request.Content = $content
+        $cts = New-Object System.Threading.CancellationTokenSource
+        $cts.CancelAfter([TimeSpan]::FromSeconds([Math]::Max(1, $TimeoutSec)))
+        $task = $Client.SendAsync($request, $cts.Token)
+        return [pscustomobject]@{
+            Task       = $task
+            Request    = $request
+            Content    = $content
+            FileStream = $fileStream
+            Cts        = $cts
+            ErrorInfo  = $null
+        }
+    }
+    catch {
+        $exception = $_.Exception
+        $fatalMessage = ''
+        if ($exception -is [System.IO.FileNotFoundException] -or $exception -is [System.IO.DirectoryNotFoundException]) {
+            $fatalMessage = ('Upload of ''{0}'' failed: file not found: {1}' -f $ObjectName, $FilePath)
+        }
+        elseif ($exception -is [System.UnauthorizedAccessException]) {
+            $fatalMessage = ('Upload of ''{0}'' failed: access denied: {1}' -f $ObjectName, $FilePath)
+        }
+        if ($request) { try { $request.Dispose() } catch { } }
+        if ($content) { try { $content.Dispose() } catch { } }
+        if ($fileStream) { try { $fileStream.Dispose() } catch { } }
+        if ($cts) { try { $cts.Dispose() } catch { } }
+        $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $exception.Message; RetryAfter = '' }
+        if ($fatalMessage) {
+            $errorInfo | Add-Member -NotePropertyName FatalMessage -NotePropertyValue $fatalMessage
+        }
+        return [pscustomobject]@{
+            Task       = $null
+            Request    = $null
+            Content    = $null
+            FileStream = $null
+            Cts        = $null
+            ErrorInfo  = $errorInfo
+        }
+    }
+}
+
+function Complete-GcsSmallUploadContext {
+    param([Parameter(Mandatory = $true)]$Context)
+
+    $success = $false
+    $errorInfo = $null
+    $response = $null
+    try {
+        if ($null -eq $Context.Task) {
+            if ($null -ne $Context.ErrorInfo) {
+                $errorInfo = $Context.ErrorInfo
+            }
+            else {
+                $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+            }
+        }
+        elseif ($Context.Task.IsFaulted) {
+            $message = 'Upload request failed.'
+            try {
+                $exception = $Context.Task.Exception
+                if ($null -ne $exception) {
+                    $baseException = $exception.GetBaseException()
+                    if ($baseException -and $baseException.Message) {
+                        $message = [string]$baseException.Message
+                    }
+                }
+            }
+            catch { }
+            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $message; RetryAfter = '' }
+        }
+        elseif ($Context.Task.IsCanceled) {
+            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'The upload request timed out or was canceled.'; RetryAfter = '' }
+        }
+        else {
+            $response = $Context.Task.GetAwaiter().GetResult()
+            $statusCode = [int]$response.StatusCode
+            if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                $success = $true
+            }
+            else {
+                $errorInfo = Get-HttpResponseErrorInfo -Response $response
+            }
+        }
+    }
+    catch {
+        $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $_.Exception.Message; RetryAfter = '' }
+    }
+    finally {
+        if ($response) { try { $response.Dispose() } catch { } }
+        if ($Context.Content) { try { $Context.Content.Dispose() } catch { } }
+        if ($Context.FileStream) { try { $Context.FileStream.Dispose() } catch { } }
+        if ($Context.Request) { try { $Context.Request.Dispose() } catch { } }
+        if ($Context.Cts) { try { $Context.Cts.Dispose() } catch { } }
+    }
+    return [pscustomobject]@{
+        Success   = $success
+        ErrorInfo = $errorInfo
+    }
+}
+
+function Remove-GcsSmallUploadContext {
+    param($Context)
+
+    if ($null -eq $Context) {
+        return
+    }
+    if ($Context.Content) { try { $Context.Content.Dispose() } catch { } }
+    if ($Context.FileStream) { try { $Context.FileStream.Dispose() } catch { } }
+    if ($Context.Request) { try { $Context.Request.Dispose() } catch { } }
+    if ($Context.Cts) { try { $Context.Cts.Dispose() } catch { } }
+}
+
+function Send-GcsUploadBatch {
+    param(
+        [Parameter(Mandatory = $true)][string]$Bucket,
+        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][string]$SnapshotLeaf
+    )
+
+    $client = Get-GcsHttpClient
+    $smallThreshold = [long]$script:SmallFileUploadThreshold
+    $concurrency = [Math]::Max(1, [int]$script:UploadConcurrency)
+    $smallItems = New-Object System.Collections.Generic.List[object]
+    $largeItems = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $Entries) {
+        $objectName = '{0}/{1}/{2}' -f $entry.FolderPath, $SnapshotLeaf, $entry.FileName
+        $item = [pscustomobject]@{
+            ObjectName = $objectName
+            FilePath   = $entry.File.FullName
+            Length     = [long]$entry.File.Length
+        }
+        if ($item.Length -le $smallThreshold) {
+            [void]$smallItems.Add($item)
+        }
+        else {
+            [void]$largeItems.Add($item)
+        }
+    }
+
+    $uploadedCount = 0
+    if ($smallItems.Count -gt 0) {
+        $pending = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $smallItems) {
+            [void]$pending.Add([pscustomobject]@{ Item = $item; Attempt = 0; ReadyAt = [DateTime]::UtcNow })
+        }
+        $inFlight = New-Object System.Collections.Generic.List[object]
+        $currentToken = Get-AuthToken
+        $tokenRefreshNeeded = $false
+        $fatalMessage = ''
+
+        try {
+            while ($pending.Count -gt 0 -or $inFlight.Count -gt 0) {
+                for ($index = $inFlight.Count - 1; $index -ge 0; $index--) {
+                    $context = $inFlight[$index]
+                    if ($null -ne $context.Task -and -not $context.Task.IsCompleted) {
+                        continue
+                    }
+                    $inFlight.RemoveAt($index)
+                    $outcome = Complete-GcsSmallUploadContext -Context $context
+                    if ($outcome.Success) {
+                        $uploadedCount++
+                        continue
+                    }
+                    $errorInfo = $outcome.ErrorInfo
+                    if ($null -eq $errorInfo) {
+                        $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+                    }
+                    if ($errorInfo.PSObject.Properties['FatalMessage'] -and $errorInfo.FatalMessage) {
+                        $fatalMessage = [string]$errorInfo.FatalMessage
+                        break
+                    }
+                    if ($errorInfo.StatusCode -eq 401) {
+                        if ($context.Item.Attempt -lt $script:MaxAttempts) {
+                            $context.Item.ReadyAt = [DateTime]::UtcNow
+                            [void]$pending.Add($context.Item)
+                            $tokenRefreshNeeded = $true
+                            continue
+                        }
+                        $fatalMessage = ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $context.Item.Item.ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+                        break
+                    }
+                    if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $context.Item.Attempt -lt $script:MaxAttempts) {
+                        $delaySeconds = Get-RetryDelaySeconds -Attempt $context.Item.Attempt -RetryAfter $errorInfo.RetryAfter
+                        $context.Item.ReadyAt = [DateTime]::UtcNow.AddSeconds($delaySeconds)
+                        [void]$pending.Add($context.Item)
+                        continue
+                    }
+                    $fatalMessage = ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $context.Item.Item.ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+                    break
+                }
+                if ($fatalMessage) {
+                    break
+                }
+
+                if ($tokenRefreshNeeded -and $inFlight.Count -eq 0) {
+                    try {
+                        [void](Get-AuthToken -ForceRefresh)
+                        $currentToken = Get-AuthToken
+                        $tokenRefreshNeeded = $false
+                    }
+                    catch {
+                        $fatalMessage = 'Google authentication failed: ' + $_.Exception.Message
+                        break
+                    }
+                }
+
+                if (-not $tokenRefreshNeeded) {
+                    while ($inFlight.Count -lt $concurrency) {
+                        $now = [DateTime]::UtcNow
+                        $readyIndex = -1
+                        for ($pendingIndex = 0; $pendingIndex -lt $pending.Count; $pendingIndex++) {
+                            if ($pending[$pendingIndex].ReadyAt -le $now) {
+                                $readyIndex = $pendingIndex
+                                break
+                            }
+                        }
+                        if ($readyIndex -lt 0) {
+                            break
+                        }
+                        $workItem = $pending[$readyIndex]
+                        $pending.RemoveAt($readyIndex)
+                        $workItem.Attempt++
+                        $context = New-GcsSmallUploadContext -Client $client -Bucket $Bucket -ObjectName $workItem.Item.ObjectName -FilePath $workItem.Item.FilePath -Token $currentToken -TimeoutSec 120
+                        $context | Add-Member -NotePropertyName Item -NotePropertyValue $workItem
+                        [void]$inFlight.Add($context)
+                    }
+                    if ($fatalMessage) {
+                        break
+                    }
+                }
+
+                if ($inFlight.Count -eq 0 -and $pending.Count -gt 0) {
+                    $earliest = [DateTime]::MaxValue
+                    foreach ($pendingItem in $pending) {
+                        if ($pendingItem.ReadyAt -lt $earliest) {
+                            $earliest = $pendingItem.ReadyAt
+                        }
+                    }
+                    $waitMs = [int][Math]::Ceiling(($earliest - [DateTime]::UtcNow).TotalMilliseconds)
+                    if ($waitMs -lt 10) {
+                        $waitMs = 10
+                    }
+                    if ($waitMs -gt 1000) {
+                        $waitMs = 1000
+                    }
+                    Start-Sleep -Milliseconds $waitMs
+                    continue
+                }
+                if ($inFlight.Count -gt 0) {
+                    Start-Sleep -Milliseconds 20
+                    continue
+                }
+            }
+
+            if ($fatalMessage) {
+                throw $fatalMessage
+            }
+        }
+        finally {
+            if ($inFlight.Count -gt 0) {
+                foreach ($context in $inFlight) {
+                    try {
+                        if ($context.Cts) { $context.Cts.Cancel() }
+                    }
+                    catch { }
+                }
+                $deadline = [DateTime]::UtcNow.AddSeconds(10)
+                while ([DateTime]::UtcNow -lt $deadline) {
+                    $allCompleted = $true
+                    foreach ($context in $inFlight) {
+                        if ($null -ne $context.Task -and -not $context.Task.IsCompleted) {
+                            $allCompleted = $false
+                            break
+                        }
+                    }
+                    if ($allCompleted) {
+                        break
+                    }
+                    Start-Sleep -Milliseconds 20
+                }
+                foreach ($context in $inFlight) {
+                    if ($null -eq $context.Task -or $context.Task.IsCompleted) {
+                        try {
+                            [void](Complete-GcsSmallUploadContext -Context $context)
+                        }
+                        catch { }
+                    }
+                    else {
+                        Write-LocalLogWarning ('Upload request still running during cleanup; deferring resource disposal until it completes.')
+                        $resources = New-Object System.Collections.Generic.List[System.IDisposable]
+                        if ($context.Content) { [void]$resources.Add($context.Content) }
+                        if ($context.FileStream) { [void]$resources.Add($context.FileStream) }
+                        if ($context.Request) { [void]$resources.Add($context.Request) }
+                        if ($context.Cts) { [void]$resources.Add($context.Cts) }
+                        $registered = $false
+                        try {
+                            $registered = Register-TaskCleanup -Task $context.Task -Resources $resources.ToArray()
+                        }
+                        catch {
+                            $registered = $false
+                        }
+                        if (-not $registered) {
+                            Write-LocalLogWarning ('Could not register deferred upload cleanup; resources will be left for GC.')
+                        }
+                    }
+                }
+                $inFlight.Clear()
+            }
+        }
+    }
+
+    foreach ($item in $largeItems) {
+        Send-GcsFile -Bucket $Bucket -ObjectName $item.ObjectName -FilePath $item.FilePath -Length ([long]$item.Length)
+        $uploadedCount++
+    }
+    return $uploadedCount
 }
 
 function Remove-GcsSnapshotObjects {
@@ -3772,7 +4394,7 @@ function Show-SettingsDialog {
             }
             $fullServiceAccount = ''
             if (-not $serviceAccountText) {
-                if (-not ((Get-ConfiguredCredentialStatus -IgnoreConfig).Ready)) {
+                if (-not ((Get-ConfiguredCredentialStatus -IgnoreConfig -Synchronous).Ready)) {
                     $answer = [System.Windows.Forms.MessageBox]::Show($dialogForm, "No Google Cloud credentials were found on this computer.`n`nRun 'gcloud auth application-default login' in a command prompt, or select a credentials JSON file instead.`n`nSave settings anyway?", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
                     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
                         $currentUi.TxtServiceAccount.Focus()
@@ -4627,7 +5249,7 @@ if ($isSyncMode) {
                     $script:Credential = Read-GoogleCredential -Path $adcPath
                 }
                 else {
-                    if (-not (Test-MetadataServerAvailable)) {
+                    if (-not (Test-MetadataServerAvailable -Synchronous)) {
                         throw "No Google Cloud credentials were found. Pass -ServiceAccountJson, set GOOGLE_APPLICATION_CREDENTIALS, run 'gcloud auth application-default login' for Application Default Credentials, or run on a Compute Engine instance with a service account."
                     }
                     $script:Credential = [pscustomobject]@{
@@ -4826,9 +5448,9 @@ if ($isSyncMode) {
         Write-Log ("Uploading {0} file(s) from '{1}' to '{2}'." -f $files.Count, $SourcePath, ($dailyUris -join ', '))
         $uploadStarted = $true
 
-        foreach ($entry in $backupEntries) {
-            $objectName = '{0}/{1}/{2}' -f $entry.FolderPath, $snapshotLeaf, $entry.FileName
-            Send-GcsFile -Bucket $bucketName -ObjectName $objectName -FilePath $entry.File.FullName -Length ([long]$entry.File.Length)
+        $uploadedFileCount = Send-GcsUploadBatch -Bucket $bucketName -Entries $backupEntries -SnapshotLeaf $snapshotLeaf
+        if ($uploadedFileCount -ne $backupEntries.Count) {
+            throw ('Uploaded file count mismatch: expected {0}, uploaded {1}.' -f $backupEntries.Count, $uploadedFileCount)
         }
 
         $filesAfterUpload = @(Get-BackupSourceFiles -SourcePath $SourcePath)
@@ -5076,7 +5698,7 @@ elseif ($isTrayMode) {
         $runAfterSetup = $false
         $firstRun = $false
 
-        $credentialStatus = Get-ConfiguredCredentialStatus
+        $credentialStatus = Get-ConfiguredCredentialStatus -Synchronous
         $credentialsReady = [bool]$credentialStatus.Ready
         $configReady = $script:Config.SourcePath -and ($script:Config.BucketUri -match '^gs://[^/]+(/.*)?$') -and [bool](Get-CompanySegmentFromSourcePath -Path ([string]$script:Config.SourcePath)) -and $credentialsReady
         if (-not $configReady) {
@@ -5162,6 +5784,18 @@ elseif ($isTrayMode) {
                 Complete-SyncRun
                 return
             }
+            if ($script:MetadataProbeContext) {
+                $probeCompleted = $null
+                try {
+                    $probeCompleted = Complete-MetadataServerProbe
+                }
+                catch {
+                    $probeCompleted = $null
+                }
+                if ($null -ne $probeCompleted) {
+                    Update-TrayUi
+                }
+            }
             if (-not $script:Paused -and (Get-Date) -ge $script:NextRunAt) {
                 Start-SyncRun
             }
@@ -5223,6 +5857,45 @@ elseif ($isTrayMode) {
                 }
             }
             $script:IconCache = $null
+        }
+        if ($script:MetadataProbeContext) {
+            $probeContext = $script:MetadataProbeContext
+            $script:MetadataProbeContext = $null
+            try { if ($probeContext.Cts) { $probeContext.Cts.Cancel() } } catch { }
+            if ($null -ne $probeContext.Task) {
+                try { [void]$probeContext.Task.Wait(1000) } catch { }
+            }
+            if ($null -ne $probeContext.Task -and -not $probeContext.Task.IsCompleted) {
+                $resources = New-Object System.Collections.Generic.List[System.IDisposable]
+                if ($probeContext.Request) { [void]$resources.Add($probeContext.Request) }
+                if ($probeContext.Cts) { [void]$resources.Add($probeContext.Cts) }
+                $registered = $false
+                try { $registered = Register-TaskCleanup -Task $probeContext.Task -Resources $resources.ToArray() } catch { $registered = $false }
+                if (-not $registered) {
+                    Write-LocalLogWarning ('Could not register deferred metadata probe cleanup; resources will be left for GC.')
+                }
+            }
+            else {
+                if ($null -ne $probeContext.Task) {
+                    try {
+                        if ($probeContext.Task.IsFaulted) { $null = $probeContext.Task.Exception }
+                    }
+                    catch { }
+                    try {
+                        if ($probeContext.Task.IsCompleted -and -not $probeContext.Task.IsFaulted -and -not $probeContext.Task.IsCanceled) {
+                            $response = $probeContext.Task.Result
+                            if ($response) { $response.Dispose() }
+                        }
+                    }
+                    catch { }
+                }
+                try { if ($probeContext.Request) { $probeContext.Request.Dispose() } } catch { }
+                try { if ($probeContext.Cts) { $probeContext.Cts.Dispose() } } catch { }
+            }
+        }
+        if ($script:MetadataHttpClient) {
+            try { $script:MetadataHttpClient.Dispose() } catch { }
+            $script:MetadataHttpClient = $null
         }
         try { $mutex.ReleaseMutex() } catch { }
         try { $mutex.Dispose() } catch { }
