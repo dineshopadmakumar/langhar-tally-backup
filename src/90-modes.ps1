@@ -679,6 +679,7 @@ elseif ($isTrayMode) {
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
+    [void](Enable-ProcessDpiAwareness)
     [System.Windows.Forms.Application]::EnableVisualStyles()
     try {
         [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
@@ -757,11 +758,11 @@ elseif ($isTrayMode) {
         }
 
         $script:IconCache = @{
-            idle    = New-TrayIcon -State 'idle' -Color ([System.Drawing.ColorTranslator]::FromHtml('#2563EB'))
-            running = New-TrayIcon -State 'running' -Color ([System.Drawing.ColorTranslator]::FromHtml('#D97706'))
-            ok      = New-TrayIcon -State 'ok' -Color ([System.Drawing.ColorTranslator]::FromHtml('#16A34A'))
-            error   = New-TrayIcon -State 'error' -Color ([System.Drawing.ColorTranslator]::FromHtml('#DC2626'))
-            paused  = New-TrayIcon -State 'paused' -Color ([System.Drawing.ColorTranslator]::FromHtml('#6B7280'))
+            idle    = New-TrayIcon -State 'idle' -Color ([System.Drawing.ColorTranslator]::FromHtml($script:TrayStateColors.idle))
+            running = New-TrayIcon -State 'running' -Color ([System.Drawing.ColorTranslator]::FromHtml($script:TrayStateColors.running))
+            ok      = New-TrayIcon -State 'ok' -Color ([System.Drawing.ColorTranslator]::FromHtml($script:TrayStateColors.ok))
+            error   = New-TrayIcon -State 'error' -Color ([System.Drawing.ColorTranslator]::FromHtml($script:TrayStateColors.error))
+            paused  = New-TrayIcon -State 'paused' -Color ([System.Drawing.ColorTranslator]::FromHtml($script:TrayStateColors.paused))
         }
 
         $script:Menu = New-Object System.Windows.Forms.ContextMenuStrip
