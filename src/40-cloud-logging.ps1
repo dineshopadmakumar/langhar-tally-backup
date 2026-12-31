@@ -296,6 +296,7 @@ function Send-CloudLogEntries {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le 0) {
                 throw 'Cloud Logging request failed: cloud logging flush budget exhausted before token refresh.'
             }
+            Write-Log ('Cloud Logging request returned HTTP 401; refreshing the access token and retrying ({0} entry/entries).' -f $Entries.Count)
             $forceRefresh = $true
             continue
         }
@@ -304,6 +305,7 @@ function Send-CloudLogEntries {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le $retryDelaySec) {
                 throw ('Cloud Logging request failed (HTTP {0}): {1} (cloud logging flush budget exhausted before retry)' -f $errorInfo.StatusCode, $errorInfo.Message)
             }
+            Write-Log ('Cloud Logging request failed (HTTP {0}): {1}; retrying in {2:N1} second(s).' -f $errorInfo.StatusCode, $errorInfo.Message, $retryDelaySec)
             Start-Sleep -Seconds $retryDelaySec
             continue
         }
@@ -337,6 +339,7 @@ function Invoke-CloudLoggingFlush {
                 $batchSize = 500
                 $sentCount = 0
                 $budgetExhausted = $false
+                Write-Log ('Cloud Logging push started: sending {0} entry/entries to project {1}.' -f $entryList.Count, $script:CloudLoggingProjectId)
                 for ($start = 0; $start -lt $entryList.Count; $start += $batchSize) {
                     if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $effectiveDeadline) -le 0) {
                         Write-Log ('WARNING: Cloud Logging write skipped: cloud logging flush budget of {0} second(s) exhausted.' -f $script:CloudLogFlushBudgetSeconds)
@@ -430,7 +433,15 @@ function Start-CloudLoggingFlushProcess {
         $startInfo.RedirectStandardError = $true
         $workerProcess = [System.Diagnostics.Process]::Start($startInfo)
         if ($workerProcess) {
+            $workerPid = 0
+            try { $workerPid = $workerProcess.Id } catch { }
             try { $workerProcess.Dispose() } catch { }
+            if ($workerPid -gt 0) {
+                Write-Log ('Cloud Logging push scheduled: {0} entry/entries to project {1} (worker pid {2}).' -f @($Entries).Count, $script:CloudLoggingProjectId, $workerPid)
+            }
+            else {
+                Write-Log ('Cloud Logging push scheduled: {0} entry/entries to project {1}.' -f @($Entries).Count, $script:CloudLoggingProjectId)
+            }
         }
     }
     catch {
