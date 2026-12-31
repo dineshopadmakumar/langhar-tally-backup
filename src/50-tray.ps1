@@ -1,3 +1,55 @@
+$script:TrayStateColors = @{
+    idle    = '#2563EB'
+    running = '#D97706'
+    ok      = '#16A34A'
+    error   = '#DC2626'
+    paused  = '#6B7280'
+}
+
+function Enable-ProcessDpiAwareness {
+    # Without this the process is DPI-unaware, so Windows bitmap-scales the
+    # settings dialog on 125%/150% displays and WinForms never sees the real DPI.
+    # Must run before the first window is created.
+    try {
+        if (-not ('TallyBackup.NativeDpi' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace TallyBackup {
+    public static class NativeDpi {
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        public static bool Enable() {
+            try {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4), Windows 10 1703+.
+                // Thread-level succeeds even after the host console window exists.
+                if (SetThreadDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) {
+                    return true;
+                }
+            }
+            catch { }
+            try {
+                return SetProcessDPIAware();
+            }
+            catch {
+                return false;
+            }
+        }
+    }
+}
+'@
+        }
+        return [TallyBackup.NativeDpi]::Enable()
+    }
+    catch {
+        return $false
+    }
+}
+
 function New-TrayIcon {
     param(
         [ValidateSet('idle', 'running', 'ok', 'error', 'paused')]
@@ -377,20 +429,11 @@ function New-SettingsCard {
 
     $card.Add_Paint({
         param($sender, $e)
-        $isHc = [System.Windows.Forms.SystemInformation]::HighContrast
-        if ($isHc) {
-            $borderColor = [System.Drawing.SystemColors]::ControlDark
+        $pens = $script:SettingsPens
+        if ($null -eq $pens -or $null -eq $pens.CardBorder) {
+            return
         }
-        else {
-            $borderColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
-        }
-        $pen = [System.Drawing.Pen]::new($borderColor)
-        try {
-            $e.Graphics.DrawRectangle($pen, 0, 0, $sender.Width - 1, $sender.Height - 1)
-        }
-        finally {
-            $pen.Dispose()
-        }
+        $e.Graphics.DrawRectangle($pens.CardBorder, 0, 0, $sender.Width - 1, $sender.Height - 1)
     })
 
     $titleRow = New-Object System.Windows.Forms.TableLayoutPanel
@@ -462,6 +505,113 @@ function New-FieldRow {
     return $row
 }
 
+function New-SettingsHintLabel {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Palette,
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][System.Drawing.Font]$Font,
+        [Parameter(Mandatory = $true)][int]$MaxWidth,
+        [System.Windows.Forms.Padding]$Margin
+    )
+
+    if (-not $PSBoundParameters.ContainsKey('Margin')) {
+        $Margin = [System.Windows.Forms.Padding]::new(0, 5, 0, 0)
+    }
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $Text
+    $label.AutoSize = $true
+    $label.MaximumSize = [System.Drawing.Size]::new($MaxWidth, 0)
+    $label.Font = $Font
+    $label.ForeColor = $Palette.Muted
+    $label.BackColor = $Palette.Card
+    $label.Margin = $Margin
+    $label.UseMnemonic = $false
+    return $label
+}
+
+function New-SettingsCheckBox {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Palette,
+        [Parameter(Mandatory = $true)][string]$Text,
+        [bool]$Checked = $false,
+        [System.Windows.Forms.Padding]$Margin
+    )
+
+    if (-not $PSBoundParameters.ContainsKey('Margin')) {
+        $Margin = [System.Windows.Forms.Padding]::new(0, 2, 0, 0)
+    }
+    $box = New-Object System.Windows.Forms.CheckBox
+    $box.Text = $Text
+    $box.AutoSize = $true
+    $box.Checked = $Checked
+    $box.ForeColor = $Palette.Text
+    $box.BackColor = $Palette.Card
+    $box.Margin = $Margin
+    $box.UseMnemonic = $false
+    $box.AccessibleName = $Text
+    return $box
+}
+
+function New-StackPanel {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Palette,
+        [Parameter(Mandatory = $true)][System.Windows.Forms.Control[]]$Controls
+    )
+
+    $stack = New-Object System.Windows.Forms.TableLayoutPanel
+    $stack.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $stack.AutoSize = $true
+    $stack.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $stack.ColumnCount = 1
+    $stack.RowCount = $Controls.Count
+    $stack.BackColor = $Palette.Card
+    $stack.Margin = [System.Windows.Forms.Padding]::new(0)
+    $stack.TabStop = $false
+    [void]$stack.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    for ($i = 0; $i -lt $Controls.Count; $i++) {
+        [void]$stack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
+        [void]$stack.Controls.Add($Controls[$i], 0, $i)
+    }
+    return $stack
+}
+
+function New-PathPickerPanel {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Palette,
+        [Parameter(Mandatory = $true)][System.Windows.Forms.Control]$TextBox,
+        [Parameter(Mandatory = $true)][System.Windows.Forms.Control]$Button
+    )
+
+    $panel = New-Object System.Windows.Forms.TableLayoutPanel
+    $panel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $panel.AutoSize = $true
+    $panel.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $panel.ColumnCount = 2
+    $panel.RowCount = 1
+    $panel.BackColor = $Palette.Card
+    $panel.Margin = [System.Windows.Forms.Padding]::new(0)
+    $panel.TabStop = $false
+    [void]$panel.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    [void]$panel.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
+    [void]$panel.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
+    [void]$panel.Controls.Add($TextBox, 0, 0)
+    [void]$panel.Controls.Add($Button, 1, 0)
+    return $panel
+}
+
+function Show-SettingsWarning {
+    param(
+        [Parameter(Mandatory = $true)][System.Windows.Forms.Form]$Form,
+        [Parameter(Mandatory = $true)][string]$Message,
+        [System.Windows.Forms.Control]$Focus = $null
+    )
+
+    [System.Windows.Forms.MessageBox]::Show($Form, $Message, $Form.Text, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    if ($null -ne $Focus) {
+        $Focus.Focus()
+    }
+}
+
 function Show-SettingsDialog {
     param(
         [Parameter(Mandatory = $true)][object]$Config,
@@ -476,6 +626,7 @@ function Show-SettingsDialog {
     $form = $null
     $tips = $null
     $script:SettingsUi = $null
+    $script:SettingsPens = $null
 
     try {
         $highContrast = [bool][System.Windows.Forms.SystemInformation]::HighContrast
@@ -505,7 +656,27 @@ function Show-SettingsDialog {
             Pressed        = $(if ($highContrast) { [System.Drawing.SystemColors]::ControlDark } else { [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0') })
             Input          = $(if ($highContrast) { [System.Drawing.SystemColors]::Window } else { [System.Drawing.Color]::White })
             InputText      = $(if ($highContrast) { [System.Drawing.SystemColors]::WindowText } else { [System.Drawing.ColorTranslator]::FromHtml('#0F172A') })
+            CardBorder     = $(if ($highContrast) { [System.Drawing.SystemColors]::ControlDark } else { [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0') })
+            FooterBorder   = $(if ($highContrast) { [System.Drawing.SystemColors]::ControlDark } else { [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0') })
+            CalloutBar     = $(if ($highContrast) { [System.Drawing.SystemColors]::Highlight } else { [System.Drawing.ColorTranslator]::FromHtml('#2563EB') })
         }
+
+        # Shared GDI resources for the custom-painted chrome; created once per
+        # dialog instead of allocating a pen/brush on every repaint.
+        $script:SettingsPens = @{
+            CardBorder   = [System.Drawing.Pen]::new($palette.CardBorder)
+            FooterBorder = [System.Drawing.Pen]::new($palette.FooterBorder)
+            CalloutBar   = [System.Drawing.SolidBrush]::new($palette.CalloutBar)
+        }
+
+        # Layout widths derived from the dialog width so wrapped hint text and
+        # the field rows stay aligned if the form width ever changes.
+        $dialogWidth = 680
+        $bodyPaddingWidth = 40
+        $cardPaddingWidth = 36
+        $fieldLabelWidth = 215
+        $cardInnerWidth = $dialogWidth - $bodyPaddingWidth - $cardPaddingWidth
+        $fieldControlWidth = $cardInnerWidth - $fieldLabelWidth
 
         $form = New-Object System.Windows.Forms.Form
         $ui.Form = $form
@@ -522,7 +693,7 @@ function Show-SettingsDialog {
         $form.ShowInTaskbar = $true
         $form.AutoScaleDimensions = [System.Drawing.SizeF]::new(96, 96)
         $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
-        $form.ClientSize = [System.Drawing.Size]::new(680, 820)
+        $form.ClientSize = [System.Drawing.Size]::new($dialogWidth, 820)
         # FixedDialog prevents user resizing; keep MinimumSize unconstrained so DPI-screen clamping is never blocked.
         $form.MinimumSize = [System.Drawing.Size]::Empty
         $form.BackColor = $palette.Surface
@@ -540,12 +711,19 @@ function Show-SettingsDialog {
                 $floorHeight = 360
                 $maxWidth = [Math]::Max($floorWidth, $area.Width - $marginWidth)
                 $maxHeight = [Math]::Max($floorHeight, $area.Height - $marginHeight)
-                $targetWidth = [Math]::Min($sender.Width, $maxWidth)
-                $targetHeight = [Math]::Min($sender.Height, $maxHeight)
-                if ($targetWidth -ne $sender.Width -or $targetHeight -ne $sender.Height) {
+                $targetWidth = [Math]::Min($sender.ClientSize.Width, $maxWidth)
+                $targetHeight = $sender.ClientSize.Height
+                # Grow the dialog to fit its cards so they are visible without
+                # scrolling on typical displays; smaller screens still scroll.
+                $currentUi = $script:SettingsUi
+                if ($currentUi -and $currentUi.HeaderPanel -and $currentUi.FooterPanel -and $currentUi.BodyPanel -and $currentUi.BodyLayout) {
+                    $contentHeight = $currentUi.HeaderPanel.Height + $currentUi.FooterPanel.Height + $currentUi.BodyLayout.PreferredSize.Height + $currentUi.BodyPanel.Padding.Vertical
+                    $targetHeight = [Math]::Max($floorHeight, $contentHeight)
+                }
+                $targetHeight = [Math]::Min($targetHeight, $maxHeight)
+                if ($targetWidth -ne $sender.ClientSize.Width -or $targetHeight -ne $sender.ClientSize.Height) {
                     $sender.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-                    $sender.Width = $targetWidth
-                    $sender.Height = $targetHeight
+                    $sender.ClientSize = [System.Drawing.Size]::new($targetWidth, $targetHeight)
                     $x = $area.X + [Math]::Max(0, [int](($area.Width - $sender.Width) / 2))
                     $y = $area.Y + [Math]::Max(0, [int](($area.Height - $sender.Height) / 2))
                     $sender.Location = [System.Drawing.Point]::new($x, $y)
@@ -589,7 +767,7 @@ function Show-SettingsDialog {
             }
             else {
                 try {
-                    $fallbackEntry = New-TrayIcon -State 'idle' -Color ([System.Drawing.ColorTranslator]::FromHtml('#2563EB'))
+                    $fallbackEntry = New-TrayIcon -State 'idle' -Color $palette.Accent
                     if ($fallbackEntry) {
                         if ($fallbackEntry.Icon) {
                             [void]$ownedIcons.Add($fallbackEntry.Icon)
@@ -720,20 +898,11 @@ function Show-SettingsDialog {
         $footerPanel.TabIndex = 1
         $footerPanel.Add_Paint({
             param($sender, $e)
-            $isHc = [System.Windows.Forms.SystemInformation]::HighContrast
-            if ($isHc) {
-                $lineColor = [System.Drawing.SystemColors]::ControlDark
+            $pens = $script:SettingsPens
+            if ($null -eq $pens -or $null -eq $pens.FooterBorder) {
+                return
             }
-            else {
-                $lineColor = [System.Drawing.ColorTranslator]::FromHtml('#E2E8F0')
-            }
-            $pen = [System.Drawing.Pen]::new($lineColor)
-            try {
-                $e.Graphics.DrawLine($pen, 0, 0, $sender.Width, 0)
-            }
-            finally {
-                $pen.Dispose()
-            }
+            $e.Graphics.DrawLine($pens.FooterBorder, 0, 0, $sender.Width, 0)
         })
 
         $footerLayout = New-Object System.Windows.Forms.TableLayoutPanel
@@ -767,9 +936,9 @@ function Show-SettingsDialog {
         $btnCancel.Anchor = [System.Windows.Forms.AnchorStyles]::None
         $btnCancel.TabIndex = 1
 
-        $saveText = 'Save settings'
+        $saveText = '&Save settings'
         if ($FirstRun) {
-            $saveText = 'Finish setup'
+            $saveText = '&Finish setup'
         }
         $btnSave = New-PrimaryButton -Palette $palette -Text $saveText -Font $primaryButtonFont
         $btnSave.Margin = [System.Windows.Forms.Padding]::new(10, 0, 0, 0)
@@ -817,20 +986,7 @@ function Show-SettingsDialog {
         $btnBrowse.TabIndex = 1
         $btnBrowse.AccessibleName = 'Browse for backup folder'
 
-        $sourcePanel = New-Object System.Windows.Forms.TableLayoutPanel
-        $sourcePanel.Dock = [System.Windows.Forms.DockStyle]::Fill
-        $sourcePanel.AutoSize = $true
-        $sourcePanel.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-        $sourcePanel.ColumnCount = 2
-        $sourcePanel.RowCount = 1
-        $sourcePanel.BackColor = $palette.Card
-        $sourcePanel.Margin = [System.Windows.Forms.Padding]::new(0)
-        $sourcePanel.TabStop = $false
-        [void]$sourcePanel.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
-        [void]$sourcePanel.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$sourcePanel.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$sourcePanel.Controls.Add($txtSource, 0, 0)
-        [void]$sourcePanel.Controls.Add($btnBrowse, 1, 0)
+        $sourcePanel = New-PathPickerPanel -Palette $palette -TextBox $txtSource -Button $btnBrowse
 
         $rowSource = New-FieldRow -Palette $palette -LabelText 'Backup folder' -Control $sourcePanel
         $rowSource.TabIndex = 1
@@ -842,30 +998,8 @@ function Show-SettingsDialog {
         $txtBucket.TabIndex = 0
         $ui.TxtBucket = $txtBucket
 
-        $lblBucketHint = New-Object System.Windows.Forms.Label
-        $lblBucketHint.Text = 'The backup folder name is used as the company folder in the bucket.'
-        $lblBucketHint.AutoSize = $true
-        $lblBucketHint.MaximumSize = [System.Drawing.Size]::new(350, 0)
-        $lblBucketHint.Font = $hintFont
-        $lblBucketHint.ForeColor = $palette.Muted
-        $lblBucketHint.BackColor = $palette.Card
-        $lblBucketHint.Margin = [System.Windows.Forms.Padding]::new(0, 5, 0, 0)
-        $lblBucketHint.UseMnemonic = $false
-
-        $bucketStack = New-Object System.Windows.Forms.TableLayoutPanel
-        $bucketStack.Dock = [System.Windows.Forms.DockStyle]::Fill
-        $bucketStack.AutoSize = $true
-        $bucketStack.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-        $bucketStack.ColumnCount = 1
-        $bucketStack.RowCount = 2
-        $bucketStack.BackColor = $palette.Card
-        $bucketStack.Margin = [System.Windows.Forms.Padding]::new(0)
-        $bucketStack.TabStop = $false
-        [void]$bucketStack.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
-        [void]$bucketStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$bucketStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$bucketStack.Controls.Add($txtBucket, 0, 0)
-        [void]$bucketStack.Controls.Add($lblBucketHint, 0, 1)
+        $lblBucketHint = New-SettingsHintLabel -Palette $palette -Text 'The backup folder name is used as the company folder in the bucket.' -Font $hintFont -MaxWidth $fieldControlWidth
+        $bucketStack = New-StackPanel -Palette $palette -Controls @($txtBucket, $lblBucketHint)
 
         $rowBucket = New-FieldRow -Palette $palette -LabelText 'GCS bucket URI' -Control $bucketStack
         $rowBucket.TabIndex = 2
@@ -885,25 +1019,16 @@ function Show-SettingsDialog {
         [void]$calloutPanel.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
         $calloutPanel.Add_Paint({
             param($sender, $e)
-            $isHc = [System.Windows.Forms.SystemInformation]::HighContrast
-            if ($isHc) {
-                $barColor = [System.Drawing.SystemColors]::Highlight
+            $pens = $script:SettingsPens
+            if ($null -eq $pens -or $null -eq $pens.CalloutBar) {
+                return
             }
-            else {
-                $barColor = [System.Drawing.ColorTranslator]::FromHtml('#2563EB')
-            }
-            $brush = [System.Drawing.SolidBrush]::new($barColor)
-            try {
-                $e.Graphics.FillRectangle($brush, 0, 0, 4, $sender.Height)
-            }
-            finally {
-                $brush.Dispose()
-            }
+            $e.Graphics.FillRectangle($pens.CalloutBar, 0, 0, 4, $sender.Height)
         })
 
         $lblDestination = New-Object System.Windows.Forms.Label
         $lblDestination.AutoSize = $true
-        $lblDestination.MaximumSize = [System.Drawing.Size]::new(520, 0)
+        $lblDestination.MaximumSize = [System.Drawing.Size]::new(($cardInnerWidth - 30), 0)
         $lblDestination.Font = $calloutFont
         $lblDestination.ForeColor = $palette.CalloutText
         $lblDestination.BackColor = $palette.CalloutBack
@@ -927,45 +1052,10 @@ function Show-SettingsDialog {
         $btnBrowseServiceAccount.TabIndex = 1
         $btnBrowseServiceAccount.AccessibleName = 'Browse for Google Cloud credentials JSON file'
 
-        $serviceAccountPanel = New-Object System.Windows.Forms.TableLayoutPanel
-        $serviceAccountPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
-        $serviceAccountPanel.AutoSize = $true
-        $serviceAccountPanel.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-        $serviceAccountPanel.ColumnCount = 2
-        $serviceAccountPanel.RowCount = 1
-        $serviceAccountPanel.BackColor = $palette.Card
-        $serviceAccountPanel.Margin = [System.Windows.Forms.Padding]::new(0)
-        $serviceAccountPanel.TabStop = $false
-        [void]$serviceAccountPanel.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
-        [void]$serviceAccountPanel.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$serviceAccountPanel.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$serviceAccountPanel.Controls.Add($txtServiceAccount, 0, 0)
-        [void]$serviceAccountPanel.Controls.Add($btnBrowseServiceAccount, 1, 0)
+        $serviceAccountPanel = New-PathPickerPanel -Palette $palette -TextBox $txtServiceAccount -Button $btnBrowseServiceAccount
 
-        $lblServiceAccountHint = New-Object System.Windows.Forms.Label
-        $lblServiceAccountHint.Text = 'Optional. Service account key or gcloud ADC file. Leave blank to use gcloud Application Default Credentials or the Compute Engine metadata server.'
-        $lblServiceAccountHint.AutoSize = $true
-        $lblServiceAccountHint.MaximumSize = [System.Drawing.Size]::new(350, 0)
-        $lblServiceAccountHint.Font = $hintFont
-        $lblServiceAccountHint.ForeColor = $palette.Muted
-        $lblServiceAccountHint.BackColor = $palette.Card
-        $lblServiceAccountHint.Margin = [System.Windows.Forms.Padding]::new(0, 5, 0, 0)
-        $lblServiceAccountHint.UseMnemonic = $false
-
-        $credentialsStack = New-Object System.Windows.Forms.TableLayoutPanel
-        $credentialsStack.Dock = [System.Windows.Forms.DockStyle]::Fill
-        $credentialsStack.AutoSize = $true
-        $credentialsStack.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-        $credentialsStack.ColumnCount = 1
-        $credentialsStack.RowCount = 2
-        $credentialsStack.BackColor = $palette.Card
-        $credentialsStack.Margin = [System.Windows.Forms.Padding]::new(0)
-        $credentialsStack.TabStop = $false
-        [void]$credentialsStack.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
-        [void]$credentialsStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$credentialsStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$credentialsStack.Controls.Add($serviceAccountPanel, 0, 0)
-        [void]$credentialsStack.Controls.Add($lblServiceAccountHint, 0, 1)
+        $lblServiceAccountHint = New-SettingsHintLabel -Palette $palette -Text 'Optional. Service account key or gcloud ADC file. Leave blank to use gcloud Application Default Credentials or the Compute Engine metadata server.' -Font $hintFont -MaxWidth $fieldControlWidth
+        $credentialsStack = New-StackPanel -Palette $palette -Controls @($serviceAccountPanel, $lblServiceAccountHint)
 
         $rowCredentials = New-FieldRow -Palette $palette -LabelText 'Google Cloud credentials JSON' -Control $credentialsStack
         $rowCredentials.Margin = [System.Windows.Forms.Padding]::new(0)
@@ -996,28 +1086,13 @@ function Show-SettingsDialog {
         $rowStable.TabIndex = 2
         Add-CardRow -Card $cardSchedule -Control $rowStable
 
-        $chkStartup = New-Object System.Windows.Forms.CheckBox
-        $chkStartup.Text = 'Start Tally Backup automatically when I sign in to Windows'
-        $chkStartup.AutoSize = $true
-        $chkStartup.Checked = [bool]$Config.StartWithWindows
-        $chkStartup.ForeColor = $palette.Text
-        $chkStartup.BackColor = $palette.Card
-        $chkStartup.Margin = [System.Windows.Forms.Padding]::new(0, 2, 0, 6)
-        $chkStartup.UseMnemonic = $false
+        $chkStartup = New-SettingsCheckBox -Palette $palette -Text 'Start Tally Backup automatically when I sign in to Windows' -Checked ([bool]$Config.StartWithWindows) -Margin ([System.Windows.Forms.Padding]::new(0, 2, 0, 6))
         $chkStartup.AccessibleName = 'Start Tally Backup automatically when signing in to Windows'
         $chkStartup.TabIndex = 3
         $ui.ChkStartup = $chkStartup
         Add-CardRow -Card $cardSchedule -Control $chkStartup
 
-        $chkRunNow = New-Object System.Windows.Forms.CheckBox
-        $chkRunNow.Text = 'Run a backup immediately after saving'
-        $chkRunNow.AutoSize = $true
-        $chkRunNow.Checked = [bool]$FirstRun
-        $chkRunNow.ForeColor = $palette.Text
-        $chkRunNow.BackColor = $palette.Card
-        $chkRunNow.Margin = [System.Windows.Forms.Padding]::new(0, 4, 0, 0)
-        $chkRunNow.UseMnemonic = $false
-        $chkRunNow.AccessibleName = 'Run a backup immediately after saving'
+        $chkRunNow = New-SettingsCheckBox -Palette $palette -Text 'Run a backup immediately after saving' -Checked ([bool]$FirstRun) -Margin ([System.Windows.Forms.Padding]::new(0, 4, 0, 0))
         $chkRunNow.TabIndex = 4
         $ui.ChkRunNow = $chkRunNow
         Add-CardRow -Card $cardSchedule -Control $chkRunNow
@@ -1028,42 +1103,12 @@ function Show-SettingsDialog {
         $cardNotifications = New-SettingsCard -Palette $palette -Title 'Notifications' -TitleFont $sectionFont
         $cardNotifications.TabIndex = 2
 
-        $chkNotify = New-Object System.Windows.Forms.CheckBox
-        $chkNotify.Text = 'Show a desktop notification when a backup fails'
-        $chkNotify.AutoSize = $true
-        $chkNotify.Checked = [bool]$Config.ShowNotifications
-        $chkNotify.ForeColor = $palette.Text
-        $chkNotify.BackColor = $palette.Card
-        $chkNotify.Margin = [System.Windows.Forms.Padding]::new(0, 2, 0, 0)
-        $chkNotify.UseMnemonic = $false
-        $chkNotify.AccessibleName = 'Show a desktop notification when a backup fails'
+        $chkNotify = New-SettingsCheckBox -Palette $palette -Text 'Show a desktop notification when a backup fails' -Checked ([bool]$Config.ShowNotifications)
         $chkNotify.TabIndex = 0
         $ui.ChkNotify = $chkNotify
 
-        $lblNotifyHint = New-Object System.Windows.Forms.Label
-        $lblNotifyHint.Text = 'Alerts are shown only for failures. Successful backups update the tray icon silently, and clicking an alert opens the log.'
-        $lblNotifyHint.AutoSize = $true
-        $lblNotifyHint.MaximumSize = [System.Drawing.Size]::new(520, 0)
-        $lblNotifyHint.Font = $hintFont
-        $lblNotifyHint.ForeColor = $palette.Muted
-        $lblNotifyHint.BackColor = $palette.Card
-        $lblNotifyHint.Margin = [System.Windows.Forms.Padding]::new(0, 6, 0, 0)
-        $lblNotifyHint.UseMnemonic = $false
-
-        $notifyStack = New-Object System.Windows.Forms.TableLayoutPanel
-        $notifyStack.Dock = [System.Windows.Forms.DockStyle]::Fill
-        $notifyStack.AutoSize = $true
-        $notifyStack.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-        $notifyStack.ColumnCount = 1
-        $notifyStack.RowCount = 2
-        $notifyStack.BackColor = $palette.Card
-        $notifyStack.Margin = [System.Windows.Forms.Padding]::new(0)
-        $notifyStack.TabStop = $false
-        [void]$notifyStack.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
-        [void]$notifyStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$notifyStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$notifyStack.Controls.Add($chkNotify, 0, 0)
-        [void]$notifyStack.Controls.Add($lblNotifyHint, 0, 1)
+        $lblNotifyHint = New-SettingsHintLabel -Palette $palette -Text 'Alerts are shown only for failures. Successful backups update the tray icon silently, and clicking an alert opens the log.' -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $notifyStack = New-StackPanel -Palette $palette -Controls @($chkNotify, $lblNotifyHint)
 
         Add-CardRow -Card $cardNotifications -Control $notifyStack
         Add-CardRow -Card $bodyLayout -Control $cardNotifications
@@ -1072,15 +1117,7 @@ function Show-SettingsDialog {
         $cardCloudLogging = New-SettingsCard -Palette $palette -Title 'Cloud logging' -TitleFont $sectionFont
         $cardCloudLogging.TabIndex = 3
 
-        $chkCloudLogging = New-Object System.Windows.Forms.CheckBox
-        $chkCloudLogging.Text = 'Send sync logs to Google Cloud Logging'
-        $chkCloudLogging.AutoSize = $true
-        $chkCloudLogging.Checked = [bool]$Config.CloudLoggingEnabled
-        $chkCloudLogging.ForeColor = $palette.Text
-        $chkCloudLogging.BackColor = $palette.Card
-        $chkCloudLogging.Margin = [System.Windows.Forms.Padding]::new(0, 2, 0, 6)
-        $chkCloudLogging.UseMnemonic = $false
-        $chkCloudLogging.AccessibleName = 'Send sync logs to Google Cloud Logging'
+        $chkCloudLogging = New-SettingsCheckBox -Palette $palette -Text 'Send sync logs to Google Cloud Logging' -Checked ([bool]$Config.CloudLoggingEnabled) -Margin ([System.Windows.Forms.Padding]::new(0, 2, 0, 6))
         $chkCloudLogging.TabIndex = 1
         $ui.ChkCloudLogging = $chkCloudLogging
         Add-CardRow -Card $cardCloudLogging -Control $chkCloudLogging
@@ -1091,30 +1128,8 @@ function Show-SettingsDialog {
         $txtGcpProjectId.TabIndex = 0
         $ui.TxtGcpProjectId = $txtGcpProjectId
 
-        $lblGcpProjectIdHint = New-Object System.Windows.Forms.Label
-        $lblGcpProjectIdHint.Text = 'Optional. Read from the service account key when blank. Required for Cloud Logging with ADC unless quota_project_id is set.'
-        $lblGcpProjectIdHint.AutoSize = $true
-        $lblGcpProjectIdHint.MaximumSize = [System.Drawing.Size]::new(350, 0)
-        $lblGcpProjectIdHint.Font = $hintFont
-        $lblGcpProjectIdHint.ForeColor = $palette.Muted
-        $lblGcpProjectIdHint.BackColor = $palette.Card
-        $lblGcpProjectIdHint.Margin = [System.Windows.Forms.Padding]::new(0, 5, 0, 0)
-        $lblGcpProjectIdHint.UseMnemonic = $false
-
-        $projectIdStack = New-Object System.Windows.Forms.TableLayoutPanel
-        $projectIdStack.Dock = [System.Windows.Forms.DockStyle]::Fill
-        $projectIdStack.AutoSize = $true
-        $projectIdStack.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-        $projectIdStack.ColumnCount = 1
-        $projectIdStack.RowCount = 2
-        $projectIdStack.BackColor = $palette.Card
-        $projectIdStack.Margin = [System.Windows.Forms.Padding]::new(0)
-        $projectIdStack.TabStop = $false
-        [void]$projectIdStack.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
-        [void]$projectIdStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$projectIdStack.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::AutoSize))
-        [void]$projectIdStack.Controls.Add($txtGcpProjectId, 0, 0)
-        [void]$projectIdStack.Controls.Add($lblGcpProjectIdHint, 0, 1)
+        $lblGcpProjectIdHint = New-SettingsHintLabel -Palette $palette -Text 'Optional. Read from the service account key when blank. Required for Cloud Logging with ADC unless quota_project_id is set.' -Font $hintFont -MaxWidth $fieldControlWidth
+        $projectIdStack = New-StackPanel -Palette $palette -Controls @($txtGcpProjectId, $lblGcpProjectIdHint)
 
         $rowGcpProjectId = New-FieldRow -Palette $palette -LabelText 'GCP project ID' -Control $projectIdStack
         $rowGcpProjectId.TabIndex = 2
@@ -1140,7 +1155,15 @@ function Show-SettingsDialog {
         [void]$form.Controls.Add($headerPanel)
         [void]$form.Controls.Add($footerPanel)
 
+        $ui.HeaderPanel = $headerPanel
+        $ui.FooterPanel = $footerPanel
+        $ui.BodyPanel = $bodyPanel
+        $ui.BodyLayout = $bodyLayout
         $script:SettingsUi = $ui
+
+        # Start the metadata-server probe now (non-blocking) so the Save handler
+        # does not have to block the UI thread waiting for it.
+        try { [void](Get-ConfiguredCredentialStatus -IgnoreConfig) } catch { }
 
         $btnBrowse.Add_Click({
             $currentUi = $script:SettingsUi
@@ -1192,24 +1215,40 @@ function Show-SettingsDialog {
             $projectIdText = $currentUi.TxtGcpProjectId.Text.Trim()
 
             if (-not $sourceText) {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, 'Enter the backup folder path.', 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                $currentUi.TxtSource.Focus()
+                Show-SettingsWarning -Form $dialogForm -Message 'Enter the backup folder path.' -Focus $currentUi.TxtSource
                 return
             }
             if ($bucketText -notmatch '^gs://[^/]+(/.*)?$') {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, 'Enter a Cloud Storage URI like gs://langhar-tally-backup. The backup folder name is added as the company folder automatically.', 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                $currentUi.TxtBucket.Focus()
+                Show-SettingsWarning -Form $dialogForm -Message 'Enter a Cloud Storage URI like gs://langhar-tally-backup. The backup folder name is added as the company folder automatically.' -Focus $currentUi.TxtBucket
                 return
             }
             if ($projectIdText -and $projectIdText -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]*$') {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, 'Enter a Google Cloud project ID like my-project-123, or leave it blank to read it from the credentials.', 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                $currentUi.TxtGcpProjectId.Focus()
+                Show-SettingsWarning -Form $dialogForm -Message 'Enter a Google Cloud project ID like my-project-123, or leave it blank to read it from the credentials.' -Focus $currentUi.TxtGcpProjectId
                 return
             }
             $fullServiceAccount = ''
             if (-not $serviceAccountText) {
-                if (-not ((Get-ConfiguredCredentialStatus -IgnoreConfig -Synchronous).Ready)) {
-                    $answer = [System.Windows.Forms.MessageBox]::Show($dialogForm, "No Google Cloud credentials were found on this computer.`n`nRun 'gcloud auth application-default login' in a command prompt, or select a credentials JSON file instead.`n`nSave settings anyway?", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                $credentialReady = $false
+                try {
+                    $credentialReady = [bool](Get-ConfiguredCredentialStatus -IgnoreConfig).Ready
+                    if (-not $credentialReady -and $null -ne $script:MetadataProbeContext) {
+                        # The probe started when the dialog opened is still in flight.
+                        # Wait briefly for it instead of blocking on a fresh probe.
+                        $waitUntil = (Get-Date).AddMilliseconds(1200)
+                        while ($null -ne $script:MetadataProbeContext -and (Get-Date) -lt $waitUntil) {
+                            Start-Sleep -Milliseconds 50
+                            $probeCompleted = $null
+                            try { $probeCompleted = Complete-MetadataServerProbe } catch { $probeCompleted = $null }
+                            if ($null -ne $probeCompleted) { break }
+                        }
+                        $credentialReady = [bool](Get-ConfiguredCredentialStatus -IgnoreConfig).Ready
+                    }
+                }
+                catch {
+                    $credentialReady = $false
+                }
+                if (-not $credentialReady) {
+                    $answer = [System.Windows.Forms.MessageBox]::Show($dialogForm, "No Google Cloud credentials were found on this computer.`n`nRun 'gcloud auth application-default login' in a command prompt, or select a credentials JSON file instead.`n`nSave settings anyway?", $dialogForm.Text, [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
                     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
                         $currentUi.TxtServiceAccount.Focus()
                         return
@@ -1221,13 +1260,11 @@ function Show-SettingsDialog {
                     $fullServiceAccount = Get-FullPath -Path $serviceAccountText
                 }
                 catch {
-                    [System.Windows.Forms.MessageBox]::Show($dialogForm, "The credentials JSON path is not valid:`n`n$serviceAccountText", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                    $currentUi.TxtServiceAccount.Focus()
+                    Show-SettingsWarning -Form $dialogForm -Message ("The credentials JSON path is not valid:`n`n" + $serviceAccountText) -Focus $currentUi.TxtServiceAccount
                     return
                 }
                 if (-not (Test-Path -LiteralPath $fullServiceAccount -PathType Leaf)) {
-                    [System.Windows.Forms.MessageBox]::Show($dialogForm, "The credentials JSON file was not found:`n`n$fullServiceAccount", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                    $currentUi.TxtServiceAccount.Focus()
+                    Show-SettingsWarning -Form $dialogForm -Message ("The credentials JSON file was not found:`n`n" + $fullServiceAccount) -Focus $currentUi.TxtServiceAccount
                     return
                 }
                 $serviceAccountValid = $false
@@ -1240,8 +1277,7 @@ function Show-SettingsDialog {
                     $serviceAccountError = $_.Exception.Message
                 }
                 if (-not $serviceAccountValid) {
-                    [System.Windows.Forms.MessageBox]::Show($dialogForm, "The selected file is not a supported Google Cloud credentials file.`n`n$serviceAccountError`n`nChoose a service account key (client_email and private_key) or a gcloud Application Default Credentials file (client_id, client_secret, and refresh_token).", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                    $currentUi.TxtServiceAccount.Focus()
+                    Show-SettingsWarning -Form $dialogForm -Message ("The selected file is not a supported Google Cloud credentials file.`n`n" + $serviceAccountError + "`n`nChoose a service account key (client_email and private_key) or a gcloud Application Default Credentials file (client_id, client_secret, and refresh_token).") -Focus $currentUi.TxtServiceAccount
                     return
                 }
             }
@@ -1252,27 +1288,23 @@ function Show-SettingsDialog {
                 $stateIsInsideSource = Test-PathIsWithin -Path $script:StatePath -ParentPath $fullSource
             }
             catch {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, "The backup folder path is not valid:`n`n$sourceText", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                $currentUi.TxtSource.Focus()
+                Show-SettingsWarning -Form $dialogForm -Message ("The backup folder path is not valid:`n`n" + $sourceText) -Focus $currentUi.TxtSource
                 return
             }
             if (-not (Get-CompanySegmentFromSourcePath -Path $fullSource)) {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, 'The backup folder name is used as the company name in the GCS path, but it has no usable letters or digits. Use a folder whose name identifies the company (for example Acme & Co becomes acme-co).', 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                $currentUi.TxtSource.Focus()
+                Show-SettingsWarning -Form $dialogForm -Message 'The backup folder name is used as the company name in the GCS path, but it has no usable letters or digits. Use a folder whose name identifies the company (for example Acme & Co becomes acme-co).' -Focus $currentUi.TxtSource
                 return
             }
             if ($logIsInsideSource) {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, 'The backup folder cannot contain the Tally Backup app folder because the log file is stored there. Choose a different folder.', 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                $currentUi.TxtSource.Focus()
+                Show-SettingsWarning -Form $dialogForm -Message 'The backup folder cannot contain the Tally Backup app folder because the log file is stored there. Choose a different folder.' -Focus $currentUi.TxtSource
                 return
             }
             if ($stateIsInsideSource) {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, 'The backup folder cannot contain the Tally Backup app folder because the sync state file is stored there. Choose a different folder.', 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-                $currentUi.TxtSource.Focus()
+                Show-SettingsWarning -Form $dialogForm -Message 'The backup folder cannot contain the Tally Backup app folder because the sync state file is stored there. Choose a different folder.' -Focus $currentUi.TxtSource
                 return
             }
             if (-not (Test-Path -LiteralPath $fullSource -PathType Container)) {
-                $answer = [System.Windows.Forms.MessageBox]::Show($dialogForm, "The backup folder does not exist yet:`n`n$fullSource`n`nThe backup will fail until Tally creates it. Save anyway?", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                $answer = [System.Windows.Forms.MessageBox]::Show($dialogForm, "The backup folder does not exist yet:`n`n$fullSource`n`nThe backup will fail until Tally creates it. Save anyway?", $dialogForm.Text, [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
                 if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
                     $currentUi.TxtSource.Focus()
                     return
@@ -1295,14 +1327,14 @@ function Show-SettingsDialog {
                 Save-Config -Config $newConfig
             }
             catch {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, "Could not save settings:`n`n$($_.Exception.Message)", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                [System.Windows.Forms.MessageBox]::Show($dialogForm, "Could not save settings:`n`n$($_.Exception.Message)", $dialogForm.Text, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
                 return
             }
             try {
                 Set-StartupRegistration -ScriptPath $script:ScriptPath -ConfigPath $script:ConfigPath -Enabled $newConfig.StartWithWindows
             }
             catch {
-                [System.Windows.Forms.MessageBox]::Show($dialogForm, "Settings saved, but the Windows startup setting could not be updated:`n`n$($_.Exception.Message)", 'Tally Backup Settings', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                [System.Windows.Forms.MessageBox]::Show($dialogForm, "Settings saved, but the Windows startup setting could not be updated:`n`n$($_.Exception.Message)", $dialogForm.Text, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
             }
 
             $dialogForm.Tag = [pscustomobject]@{
@@ -1327,6 +1359,14 @@ function Show-SettingsDialog {
         }
         if ($form) {
             try { $form.Dispose() } catch { }
+        }
+        if ($script:SettingsPens) {
+            foreach ($paintResource in @($script:SettingsPens.Values)) {
+                if ($paintResource) {
+                    try { $paintResource.Dispose() } catch { }
+                }
+            }
+            $script:SettingsPens = $null
         }
         foreach ($icon in @($ownedIcons)) {
             try { $icon.Dispose() } catch { }
