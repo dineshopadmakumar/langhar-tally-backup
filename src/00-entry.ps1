@@ -1,0 +1,280 @@
+<#
+.SYNOPSIS
+Installs and runs the Tally Backup tray app that backs up Tally folders to Google Cloud Storage.
+
+.DESCRIPTION
+This single script contains the launcher/installer, the notification-area tray app and
+settings UI, and the Google Cloud Storage sync engine.
+
+Modes:
+  Launcher (default)
+    Running this script from any folder other than the install folder stops a running
+    tray (asking it to exit so it restarts with the new version), atomically swaps the
+    installed Tally-Backup.ps1 in %LOCALAPPDATA%\Programs\Tally Backup (temp file +
+    move), copies assets\ the same way, writes sync-tally-backups.config.json when
+    missing, creates the Start Menu shortcut "Tally Backup", updates the HKCU Run value
+    "LangharTallyBackup" only when the installation is configured (cancelling first-run
+    Setup leaves no startup entry), and starts the installed script hidden in tray mode
+    (-Tray). To update, run this script again from the folder containing the new version;
+    settings, logs, and sync state in the install folder are preserved. If the running
+    tray does not exit on the restart request (for example an older version), the
+    launcher stops and asks you to exit the tray first. There is no separate installer.
+
+  Tray (-Tray)
+    Shows the notification-area icon and settings dialog, runs scheduled syncs, shows
+    failure notifications, tails the log, and manages startup registration. The menu
+    and tooltip show the app version. First-run Setup opens only when the installation
+    is unconfigured: missing credentials on a configured install show an error state
+    instead of blocking on Setup. A running sync can be cancelled from the menu, and a
+    sync child that exceeds the 240-minute watchdog is terminated and reported as an
+    error. A pending run (files still changing) is retried within two minutes instead
+    of waiting the full sync interval. Internal switch used by the launcher.
+
+  Sync (-Sync)
+    Uploads a completed backup folder to GCS by mirroring the source folder structure
+    and files directly in the bucket (for example FY 26-27/TDBK1800_100000.001).
+    Existing objects are never overwritten: unchanged files (same MD5) are skipped,
+    and changed files are uploaded as a new content-hashed version next to the
+    original (for example FY 26-27/TDBK1800_100000-3f3bdce45566.001). No timestamped
+    snapshot folders or completion markers are created. Sync mode is also selected
+    automatically when sync parameters are supplied without -Tray. When -ResultPath is
+    supplied, a JSON result (Status, Message, SnapshotUri, FileCount, CompanyName,
+    TimestampUtc) is written atomically. Exit codes: 0 = success or dry run, 1 = error,
+    2 = pending (files still changing), 3 = unchanged (already uploaded), 4 = another
+    sync is running.
+
+Launcher examples:
+  .\Tally-Backup.ps1
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .\Tally-Backup.ps1
+
+Sync CLI examples:
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DryRun
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Latest' -CompanyName 'Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
+
+Company name resolution (Sync mode)
+  The company folder in the bucket comes from -CompanyName and then the backup folder name.
+  The resolved name is normalised to a lowercased, hyphenated segment (Acme & Co becomes
+  acme-co).
+
+.NOTES
+Requires Windows PowerShell 5.1 (or PowerShell 7) on Windows. Authenticates with Google
+Cloud Application Default Credentials (ADC): pass -ServiceAccountJson (alias
+-CredentialFile), set GOOGLE_APPLICATION_CREDENTIALS, run
+'gcloud auth application-default login', or run on a Compute Engine instance with a
+service account. The identity needs Storage Object Admin access to the bucket, plus
+Logs Writer (roles/logging.logWriter) for Cloud Logging. The bucket must already exist.
+When a credentials file is used, sync logs a warning (it does not fail) if accounts
+other than the current user, SYSTEM or Administrators can read that file.
+
+Settings are stored in sync-tally-backups.config.json next to this script (override with
+-ConfigPath in launcher/tray mode). Logs use sync-tally-backups.log (rotated to
+sync-tally-backups.log.old when it reaches 5 MB) and state uses
+sync-tally-backups.state.json. Local MD5 hashes use
+sync-tally-backups.hashcache.json next to the state file (override with
+-HashCachePath). New configs default StartWithWindows to true, matching the launcher's
+fresh-install setup; clear the option in Settings to disable Windows startup.
+The sync never deletes local backup files.
+
+Bucket layout inside the bucket (default gs://langhar-tally-backup):
+  <backup-folder>/<file>          (mirrors the source folder structure, e.g.
+                                   FY 26-27/TDBK1800_100000.001)
+  <backup-folder>/<name>-<hash>.<ext>  (new version when local content changes)
+  <backup-folder> is the folder structure below the source path (for example
+  FY 26-27), or the source folder's own name when files sit directly in it.
+
+Existing objects are never overwritten (uploads use ifGenerationMatch=0). Each sync
+lists the target folder once, compares local MD5 with the remote md5Hash, skips files
+whose content already exists, and uploads changed content under a versioned name
+(e.g. TDBK1800_100000-3f3bdce45566.001) so existing objects are never replaced.
+No timestamped snapshot folders or completion markers are created. If an upload fails
+partway through, objects already written stay in place and are reused on the next run.
+Old timestamped snapshot folders under daily/ from earlier versions are not touched.
+Once every 24 hours an unchanged snapshot is re-verified against a bucket listing, so
+objects removed outside the app are uploaded again.
+
+Local MD5 cache
+  A JSON hash cache lives next to the sync state file (for example
+  sync-tally-backups.hashcache.json) or at -HashCachePath. Each entry is keyed by
+  relative path plus file length, last-write UTC ticks and creation UTC ticks, so
+  unchanged files reuse their MD5 without being read again. Entries are rehashed
+  after 30 days, when metadata changes, or when the cache is missing or corrupt.
+  Upload responses seed the cache with the object's md5Hash, so the first sync
+  does not add an extra full read of every uploaded file. Files that need a fresh
+  hash (any file without a valid entry, including files new to the cache) are
+  hashed by a small worker pool while remote objects are listed. Runs that find
+  nothing to upload also fill missing cache entries, so a deleted or upgraded
+  cache is warmed before the next changed sync. The cache file is only rewritten
+  when an entry changed or stale keys were pruned. The cache is always stored
+  outside the backup source folder and can be deleted safely.
+
+Cloud logging
+  When a project ID is available from the service account key, ADC quota_project_id,
+  metadata server, or -GcpProjectId, each run writes structured entries to Cloud
+  Logging log "tally-backup". jsonPayload.event values: sync_started, sync_completed
+  (files uploaded), sync_unchanged, sync_pending, sync_dry_run,
+  sync_skipped_already_running, sync_failed, and sync_log. Outcome entries include
+  status, exit_code, duration_ms, company, source/destination and file counts.
+  Entries carry host/company/run_id labels, UTC millisecond timestamps and an
+  insertId. Warnings use severity WARNING; failures use severity ERROR. Create
+  a log-based alert on:
+    logName="projects/<PROJECT_ID>/logs/tally-backup" AND jsonPayload.event="sync_failed"
+  or on severity>=ERROR. For a success heartbeat, alert on absence of a run with
+  jsonPayload.status="success" OR jsonPayload.status="unchanged" (sync_completed
+  alone only fires when files were actually uploaded). Configure -NoCloudLogging
+  to disable Cloud Logging.
+  Cloud logging is best-effort and runs off the completion path: the sync result
+  is written before the optional Logging flush, which runs in a detached background
+  worker capped at 20 seconds total (10s per Logging batch). A slow logging
+  endpoint does not delay the result or tray feedback. Dry-run runs also report a
+  sync_dry_run entry unless -NoCloudLogging is set.
+
+Source layout
+  This installed script is generated from the numbered sources in src\ by
+  tools\build.py. Edit the files under src\ and rebuild (python3 tools/build.py);
+  python3 tools/build.py --check verifies that Tally-Backup.ps1 matches them.
+  Do not edit Tally-Backup.ps1 directly.
+#>
+
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Position = 0)]
+    [string]$SourcePath = '',
+
+    [string]$ConfigPath = '',
+
+    [switch]$Tray,
+    [switch]$Sync,
+
+    [string]$BucketUri = 'gs://langhar-tally-backup',
+
+    [Alias('CredentialFile')]
+    [string]$ServiceAccountJson = '',
+
+    [string]$CompanyName = '',
+
+    [string]$GcpProjectId = '',
+
+    [switch]$NoCloudLogging,
+
+    [int]$StableMinutes = 5,
+
+    [switch]$DryRun,
+
+    [string]$LogPath = '',
+
+    [string]$StatePath = '',
+
+    [string]$HashCachePath = '',
+
+    [string]$ResultPath = '',
+
+    # Internal: path to a serialized cloud-log job used by the detached flush worker.
+    [string]$CloudLogFlushFile = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Ensure outbound HTTPS requests use TLS 1.2+ (and TLS 1.3 when the runtime
+# supports it) without dropping other protocol flags already configured.
+try {
+    $tlsProtocols = [Net.ServicePointManager]::SecurityProtocol
+    $tls12Flags = $tlsProtocols -bor [Net.SecurityProtocolType]::Tls12
+    $tlsFlags = $tls12Flags
+    try {
+        $tls13Value = [Net.SecurityProtocolType]'Tls13'
+        if ($null -ne $tls13Value) {
+            $tlsFlags = $tlsFlags -bor $tls13Value
+        }
+    }
+    catch { }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = $tlsFlags
+    }
+    catch {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = $tls12Flags
+        }
+        catch { }
+    }
+}
+catch { }
+
+$script:AppDir = $PSScriptRoot
+if (-not $script:AppDir) {
+    $script:AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+}
+$script:ScriptPath = $PSCommandPath
+if (-not $script:ScriptPath) {
+    $script:ScriptPath = Join-Path $script:AppDir 'Tally-Backup.ps1'
+}
+$script:AssetDir = Join-Path $script:AppDir 'assets'
+$script:TrayAssetDir = Join-Path $script:AssetDir 'tray'
+$script:AppIconPath = Join-Path $script:AssetDir 'tally-backup.ico'
+$script:BrandMarkPath = Join-Path $script:AssetDir 'brand-mark.png'
+$script:BrandFontRegularPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Regular.ttf'
+$script:BrandFontBoldPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Bold.ttf'
+$script:BrandFontCollection = $null
+$script:BrandFontFamily = $null
+
+if (-not $LogPath) {
+    $LogPath = Join-Path $script:AppDir 'sync-tally-backups.log'
+}
+if (-not $StatePath) {
+    $StatePath = Join-Path $script:AppDir 'sync-tally-backups.state.json'
+}
+$script:LogPath = $LogPath
+$script:StatePath = $StatePath
+$script:HashCachePath = $HashCachePath
+$script:HashCacheRevalidateDays = 30
+$script:HashCacheDirty = $false
+$script:RemoteVerifyIntervalHours = 24
+$script:LogMaxBytes = [long](5 * 1024 * 1024)
+$script:LogInitializedPath = ''
+$script:CloudLoggingActive = $true
+$script:CloudLoggingBatchTimeoutSec = 10
+$script:CloudLogFlushBudgetSeconds = 20
+$script:CloudLogFlushDeadlineUtc = [datetime]::MaxValue
+$script:SyncRunId = ''
+$script:SyncStartedAtUtc = $null
+$script:ResolvedCredentialPath = ''
+$script:UploadConcurrency = 4
+$script:LargeFileUploadConcurrency = 3
+$script:HashConcurrency = [Math]::Min(4, [Math]::Max(2, [Environment]::ProcessorCount))
+$script:SmallFileUploadThreshold = [long](8 * 1024 * 1024)
+$script:LargeFileChunkSize = [long](8 * 1024 * 1024)
+$script:LargeFileChunkTimeoutSec = 300
+$script:MetadataHttpClient = $null
+$script:MetadataProbeContext = $null
+$script:CredentialStatusCache = $null
+$script:CredentialStatusCacheSeconds = 60
+$script:AppVersion = '1.0.0'
+$script:TrayMutexName = 'Local\LangharTallyBackupTray'
+$script:TrayRestartEventName = 'Local\LangharTallyBackupTrayRestart'
+$script:SyncMutexNames = @('Global\LangharTallyBackupSync', 'Local\LangharTallyBackupSync')
+$script:SyncWatchdogMinutes = 240
+
+$isCloudLogFlushMode = [bool]($CloudLogFlushFile -and $CloudLogFlushFile.Trim())
+$isSyncMode = [bool]$Sync
+$isTrayMode = [bool]$Tray
+if (-not $isSyncMode -and -not $isTrayMode) {
+    $syncParameterNames = @(
+        'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
+        'GcpProjectId', 'NoCloudLogging',
+        'StableMinutes', 'DryRun', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
+    )
+    foreach ($parameterName in $syncParameterNames) {
+        if ($PSBoundParameters.ContainsKey($parameterName)) {
+            $isSyncMode = $true
+            break
+        }
+    }
+}
+if ($isSyncMode -and $isTrayMode) {
+    try {
+        [Console]::Error.WriteLine('Use either -Tray or -Sync, not both.')
+    }
+    catch { }
+    exit 1
+}
