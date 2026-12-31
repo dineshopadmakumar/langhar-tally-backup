@@ -11,15 +11,44 @@ BeforeAll {
     if ($parseErrors -and $parseErrors.Count -gt 0) {
         throw ("Tally-Backup.ps1 has parse errors: {0}" -f $parseErrors[0].Message)
     }
+    $script:AppAst = $ast
 
     $functionsToLoad = @(
         'ConvertTo-CompanyPathSegment',
         'ConvertTo-QuotedArgument',
         'ConvertTo-ClampedInt',
         'Test-IsVolatileFilePath',
+        'Write-AtomicTextFile',
+        'Test-BucketUri',
+        'Test-GcpProjectId',
+        'Test-HasProperty',
+        'Get-LastMatchingLine',
+        'Get-DefaultConfig',
+        'Read-ConfigFromPath',
+        'Save-Config',
+        'Clear-CredentialStatusCache',
+        'Write-LocalLogWarning',
+        'Get-StartupCommand',
+        'Get-PowerShellExecutable',
+        'Get-FullPath',
+        'Get-BackupSourceFiles',
+        'Get-BackupFileIdentity',
+        'Test-BackupFileIdentityEqual',
+        'Get-LocalFileMd5Info',
+        'Get-LocalFileMd5InfoCached',
+        'Read-LocalMd5Cache',
+        'Save-LocalMd5Cache',
+        'Set-LocalMd5CacheEntry',
+        'Get-LocalMd5CacheEntry',
+        'Get-LocalHashForPlanEntry',
         'Get-VersionedFileName',
         'Get-VersionNameParts',
+        'Get-VersionedLeafObjectName',
         'Get-VersionedObjectNames',
+        'Get-VersionedObjectNamesFromSortedLeaves',
+        'Add-GcsExistingObjects',
+        'New-GcsMirrorUploadPlan',
+        'New-HttpErrorInfo',
         'Get-Md5HexFromBase64',
         'Get-BackupFingerprint',
         'Resolve-HashCachePath',
@@ -357,5 +386,257 @@ Describe 'Cloud log buffering' {
         $script:CloudLogFlushed = $true
         Add-CloudLogBufferEntry -Message 'late' -Event 'sync_log' -Fields $null
         $script:CloudLogBuffer.Count | Should -Be 0
+    }
+}
+
+Describe 'Config read and write' {
+    It 'clamps out-of-range values and round-trips settings' {
+        $path = Join-Path $TestDrive 'sync-tally-backups.config.json'
+        $config = Get-DefaultConfig
+        $config.SourcePath = 'C:\TallyBackups\Acme'
+        $config.BucketUri = 'gs://bucket/folder'
+        $config.SyncIntervalMinutes = 9999
+        $config.StableMinutes = -5
+        Save-Config -Config $config -Path $path
+
+        $loaded = Read-ConfigFromPath -Path $path
+        $loaded.SourcePath | Should -Be 'C:\TallyBackups\Acme'
+        $loaded.BucketUri | Should -Be 'gs://bucket/folder'
+        $loaded.SyncIntervalMinutes | Should -Be 1440
+        $loaded.StableMinutes | Should -Be 0
+    }
+
+    It 'preserves a corrupt config and falls back to defaults' {
+        function Add-LocalLogLine { param([Parameter(Mandatory = $true)][string]$Line) }
+        $script:CloudLogBuffer = $null
+        $path = Join-Path $TestDrive 'corrupt.config.json'
+        Set-Content -LiteralPath $path -Value '{not valid json'
+
+        $loaded = Read-ConfigFromPath -Path $path
+        $loaded.SourcePath | Should -Be ''
+        (Test-Path -LiteralPath ($path + '.corrupt')) | Should -Be $true
+        (Test-Path -LiteralPath $path) | Should -Be $false
+    }
+
+    It 'keeps the installer config template in sync with Get-DefaultConfig' {
+        $repoRoot = Split-Path -Parent $script:AppScriptPath
+        $templatePath = Join-Path (Join-Path $repoRoot 'installer') 'sync-tally-backups.config.json'
+        $template = Get-Content -LiteralPath $templatePath -Raw | ConvertFrom-Json
+        $defaults = Get-DefaultConfig
+        $templateNames = @($template.PSObject.Properties.Name | Sort-Object)
+        $defaultNames = @($defaults.PSObject.Properties.Name | Sort-Object)
+        @(Compare-Object -ReferenceObject $defaultNames -DifferenceObject $templateNames).Count | Should -Be 0
+    }
+}
+
+Describe 'Validation helpers' {
+    It 'accepts only gs:// bucket URIs' {
+        Test-BucketUri -BucketUri 'gs://langhar-tally-backup' | Should -Be $true
+        Test-BucketUri -BucketUri 'gs://langhar-tally-backup/folder' | Should -Be $true
+        Test-BucketUri -BucketUri 's3://bucket' | Should -Be $false
+        Test-BucketUri -BucketUri '' | Should -Be $false
+    }
+
+    It 'allows an empty project ID and rejects invalid ones' {
+        Test-GcpProjectId -GcpProjectId '' | Should -Be $true
+        Test-GcpProjectId -GcpProjectId '  ' | Should -Be $true
+        Test-GcpProjectId -GcpProjectId 'my-project-123' | Should -Be $true
+        Test-GcpProjectId -GcpProjectId 'my project' | Should -Be $false
+    }
+
+    It 'returns the last matching log line' {
+        $lines = @('first', 'ERROR: one', 'middle', 'ERROR: two')
+        Get-LastMatchingLine -Lines $lines -Pattern '^ERROR:' | Should -Be 'ERROR: two'
+        Get-LastMatchingLine -Lines $lines -Pattern '^Skipped:' | Should -BeNullOrEmpty
+        Get-LastMatchingLine -Lines $null -Pattern '^ERROR:' | Should -BeNullOrEmpty
+    }
+
+    It 'creates error info objects from records and messages' {
+        $info = New-HttpErrorInfo -Message 'failed'
+        $info.StatusCode | Should -Be 0
+        $info.Message | Should -Be 'failed'
+        $info.RetryAfter | Should -Be ''
+        Test-HasProperty -InputObject $info -Name 'Message' | Should -Be $true
+        Test-HasProperty -InputObject $info -Name 'Missing' | Should -Be $false
+    }
+}
+
+Describe 'Get-StartupCommand' {
+    It 'builds a tray startup command with a quoted config path' {
+        $command = Get-StartupCommand -ScriptPath 'C:\Apps\Tally Backup\Tally-Backup.ps1' -ConfigPath 'C:\My Config\cfg.json'
+        $command | Should -Match '-Tray'
+        $command | Should -Match 'Tally Backup\\Tally-Backup\.ps1'
+        $command | Should -Match '"C:\\My Config\\cfg\.json"'
+    }
+}
+
+Describe 'Get-BackupSourceFiles' {
+    It 'lists normal files recursively and skips volatile files' {
+        $root = Join-Path $TestDrive 'source'
+        $sub = Join-Path $root 'FY 26-27'
+        New-Item -ItemType Directory -Path $sub -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $root 'a.001') -Value 'a'
+        Set-Content -LiteralPath (Join-Path $root 'Thumbs.db') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $root 'data.tmp') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $sub 'b.001') -Value 'b'
+
+        $files = @(Get-BackupSourceFiles -SourcePath $root)
+        $names = @($files | ForEach-Object { $_.Name } | Sort-Object)
+        $names.Count | Should -Be 2
+        $names[0] | Should -Be 'a.001'
+        $names[1] | Should -Be 'b.001'
+    }
+}
+
+Describe 'MD5 hash cache' {
+    It 'saves, reloads and prunes entries' {
+        $script:HashCacheDirty = $false
+        $cache = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([System.StringComparer]::Ordinal)
+        $nowTicks = [DateTime]::UtcNow.Ticks
+        Set-LocalMd5CacheEntry -Cache $cache -RelativePath 'FY/a.001' -Length 5 -LastWriteUtcTicks 100 -CreationUtcTicks 50 -Md5Base64 '1B2M2Y8AsgTpgAmY7PhCfg==' -ValidatedUtcTicks $nowTicks
+        $script:HashCacheDirty | Should -Be $true
+
+        $path = Join-Path $TestDrive 'sync-tally-backups.hashcache.json'
+        Save-LocalMd5Cache -Path $path -Cache $cache -CurrentRelativePaths @('FY/a.001')
+        (Test-Path -LiteralPath $path) | Should -Be $true
+        $script:HashCacheDirty | Should -Be $false
+
+        $loaded = Read-LocalMd5Cache -Path $path
+        $loaded.Loaded | Should -Be $true
+        $loaded.Entries.ContainsKey('FY/a.001') | Should -Be $true
+        $loaded.Entries['FY/a.001'].Md5Hex | Should -Be 'd41d8cd98f00b204e9800998ecf8427e'
+
+        Set-LocalMd5CacheEntry -Cache $cache -RelativePath 'stale.001' -Length 1 -LastWriteUtcTicks 1 -CreationUtcTicks 1 -Md5Base64 '1B2M2Y8AsgTpgAmY7PhCfg==' -ValidatedUtcTicks $nowTicks
+        Save-LocalMd5Cache -Path $path -Cache $cache -CurrentRelativePaths @('FY/a.001')
+        $reloaded = Read-LocalMd5Cache -Path $path
+        $reloaded.Entries.ContainsKey('stale.001') | Should -Be $false
+    }
+
+    It 'rejects cache entries that changed identity or are too old' {
+        $nowTicks = [DateTime]::UtcNow.Ticks
+        $cache = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([System.StringComparer]::Ordinal)
+        Set-LocalMd5CacheEntry -Cache $cache -RelativePath 'FY/a.001' -Length 5 -LastWriteUtcTicks 100 -CreationUtcTicks 50 -Md5Base64 '1B2M2Y8AsgTpgAmY7PhCfg==' -ValidatedUtcTicks $nowTicks
+        $identity = [pscustomobject]@{ Length = 5; LastWriteUtcTicks = 100; CreationUtcTicks = 50 }
+        $valid = Get-LocalMd5CacheEntry -Cache $cache -RelativePath 'FY/a.001' -Identity $identity -RevalidateDays 30
+        ($null -ne $valid) | Should -Be $true
+
+        $changed = [pscustomobject]@{ Length = 6; LastWriteUtcTicks = 100; CreationUtcTicks = 50 }
+        ($null -eq (Get-LocalMd5CacheEntry -Cache $cache -RelativePath 'FY/a.001' -Identity $changed -RevalidateDays 30)) | Should -Be $true
+
+        $oldTicks = [DateTime]::UtcNow.AddDays(-31).Ticks
+        Set-LocalMd5CacheEntry -Cache $cache -RelativePath 'old.001' -Length 5 -LastWriteUtcTicks 100 -CreationUtcTicks 50 -Md5Base64 '1B2M2Y8AsgTpgAmY7PhCfg==' -ValidatedUtcTicks $oldTicks
+        ($null -eq (Get-LocalMd5CacheEntry -Cache $cache -RelativePath 'old.001' -Identity $identity -RevalidateDays 30)) | Should -Be $true
+    }
+}
+
+Describe 'Versioned object index' {
+    It 'matches Get-VersionedObjectNames using a sorted leaf index' {
+        $leaves = @(
+            'TDBK1800_100000.001',
+            'TDBK1800_100000-20261231-223500.001',
+            'TDBK1800_100000-20261231-223500-2.001',
+            'TDBK1800_100000-abcdef123456.001',
+            'TDBK1800_100000-other.001',
+            'other-20261231-223500.001'
+        )
+        $leafList = New-Object System.Collections.Generic.List[string]
+        foreach ($leaf in $leaves) { [void]$leafList.Add($leaf) }
+        $sortedLeaves = [string[]]@($leaves | Sort-Object)
+        [System.Array]::Sort($sortedLeaves, [System.Collections.IComparer][System.StringComparer]::Ordinal)
+
+        $expected = @(Get-VersionedObjectNames -FolderPath 'FY 26-27' -FileName 'TDBK1800_100000.001' -FolderLeaves $leafList | Sort-Object)
+        $actual = @(Get-VersionedObjectNamesFromSortedLeaves -FolderPath 'FY 26-27' -FileName 'TDBK1800_100000.001' -SortedLeaves $sortedLeaves | Sort-Object)
+        $actual.Count | Should -Be $expected.Count
+        for ($i = 0; $i -lt $expected.Count; $i++) {
+            $actual[$i] | Should -Be $expected[$i]
+        }
+    }
+}
+
+Describe 'New-GcsMirrorUploadPlan' {
+    BeforeEach {
+        $script:planFolder = Join-Path $TestDrive ('plan-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:planFolder -Force | Out-Null
+        $script:planFile = Join-Path $script:planFolder 'TDBK1800_100000.001'
+        Set-Content -LiteralPath $script:planFile -Value 'new-data' -NoNewline
+        $fileInfo = [System.IO.FileInfo]::new($script:planFile)
+        $script:planEntry = [pscustomobject]@{
+            File         = $fileInfo
+            FolderPath   = 'FY 26-27'
+            FileName     = 'TDBK1800_100000.001'
+            RelativePath = 'FY 26-27/TDBK1800_100000.001'
+        }
+        $script:localMd5 = (Get-LocalFileMd5Info -Path $script:planFile).Base64
+        $script:localSize = [string]$fileInfo.Length
+        $script:emptyMd5 = '1B2M2Y8AsgTpgAmY7PhCfg=='
+        $script:emptySize = '0'
+    }
+
+    It 'skips a file whose content already exists under its base name' {
+        $items = @([pscustomobject]@{ name = 'FY 26-27/TDBK1800_100000.001'; md5Hash = $script:localMd5; size = $script:localSize })
+        function Invoke-GcsJsonRequest { param($Method, $Uri) return [pscustomobject]@{ items = $items } }
+        $plan = New-GcsMirrorUploadPlan -Bucket 'test-bucket' -JsonBase 'https://example.invalid/storage/v1' -Entries @($script:planEntry) -UploadFolders @('FY 26-27') -HashCache $null -VersionTimestamp '20261231-223500'
+        $plan.SkippedCount | Should -Be 1
+        $plan.UploadEntries.Count | Should -Be 0
+    }
+
+    It 'skips a file whose content exists under a timestamped version name' {
+        $items = @([pscustomobject]@{ name = 'FY 26-27/TDBK1800_100000-20260101-010101.001'; md5Hash = $script:localMd5; size = $script:localSize })
+        function Invoke-GcsJsonRequest { param($Method, $Uri) return [pscustomobject]@{ items = $items } }
+        $plan = New-GcsMirrorUploadPlan -Bucket 'test-bucket' -JsonBase 'https://example.invalid/storage/v1' -Entries @($script:planEntry) -UploadFolders @('FY 26-27') -HashCache $null -VersionTimestamp '20261231-223500'
+        $plan.SkippedCount | Should -Be 1
+        $plan.UploadEntries.Count | Should -Be 0
+    }
+
+    It 'uploads new content under a timestamped version name' {
+        $items = @([pscustomobject]@{ name = 'FY 26-27/TDBK1800_100000.001'; md5Hash = $script:emptyMd5; size = $script:emptySize })
+        function Invoke-GcsJsonRequest { param($Method, $Uri) return [pscustomobject]@{ items = $items } }
+        $plan = New-GcsMirrorUploadPlan -Bucket 'test-bucket' -JsonBase 'https://example.invalid/storage/v1' -Entries @($script:planEntry) -UploadFolders @('FY 26-27') -HashCache $null -VersionTimestamp '20261231-223500'
+        $plan.SkippedCount | Should -Be 0
+        $plan.UploadEntries.Count | Should -Be 1
+        $plan.UploadEntries[0].FileName | Should -Be 'TDBK1800_100000-20261231-223500.001'
+        $plan.UploadEntries[0].IsNewVersion | Should -Be $true
+        $plan.NewVersionCount | Should -Be 1
+    }
+
+    It 'adds a collision counter when the timestamped name is already taken' {
+        $items = @(
+            [pscustomobject]@{ name = 'FY 26-27/TDBK1800_100000.001'; md5Hash = $script:emptyMd5; size = $script:emptySize },
+            [pscustomobject]@{ name = 'FY 26-27/TDBK1800_100000-20261231-223500.001'; md5Hash = $script:emptyMd5; size = $script:emptySize }
+        )
+        function Invoke-GcsJsonRequest { param($Method, $Uri) return [pscustomobject]@{ items = $items } }
+        $plan = New-GcsMirrorUploadPlan -Bucket 'test-bucket' -JsonBase 'https://example.invalid/storage/v1' -Entries @($script:planEntry) -UploadFolders @('FY 26-27') -HashCache $null -VersionTimestamp '20261231-223500'
+        $plan.UploadEntries.Count | Should -Be 1
+        $plan.UploadEntries[0].FileName | Should -Be 'TDBK1800_100000-20261231-223500-2.001'
+    }
+}
+
+Describe 'Derived worker scripts' {
+    It 'emits every app function the worker functions call' {
+        $defs = @{}
+        foreach ($definition in @($script:AppAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))) {
+            $defs[$definition.Name] = $definition
+        }
+
+        foreach ($builderName in @('Get-GcsLargeUploadBootstrapScript', 'Get-CloudLogFlushWorkerScript')) {
+            $builderDefinition = $defs[$builderName]
+            ($null -ne $builderDefinition) | Should -Be $true
+            $assignment = $builderDefinition.Body.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$functionNames' }, $true) | Select-Object -First 1
+            ($null -ne $assignment) | Should -Be $true
+            $listed = @($assignment.Right.FindAll({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
+            $listed.Count | Should -BeGreaterThan 20
+
+            $missing = New-Object System.Collections.Generic.List[string]
+            foreach ($name in $listed) {
+                if (-not $defs.ContainsKey($name)) { continue }
+                $commands = @($defs[$name].Body.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
+                foreach ($commandName in $commands) {
+                    if ($defs.ContainsKey($commandName) -and ($listed -notcontains $commandName)) {
+                        [void]$missing.Add(('{0}: {1} -> {2}' -f $builderName, $name, $commandName))
+                    }
+                }
+            }
+            ($missing -join ', ') | Should -Be ''
+        }
     }
 }

@@ -83,6 +83,74 @@ function ConvertTo-ClampedInt {
     return $Default
 }
 
+function Write-AtomicTextFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content
+    )
+
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    $tempPath = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
+    try {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tempPath, $Content, $utf8NoBom)
+        Move-Item -LiteralPath $tempPath -Destination $Path -Force
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-BucketUri {
+    param([AllowEmptyString()][string]$BucketUri = '')
+
+    return ($BucketUri -match '^gs://[^/]+(/.*)?$')
+}
+
+function Test-GcpProjectId {
+    param([AllowEmptyString()][string]$GcpProjectId = '')
+
+    if (-not $GcpProjectId -or -not $GcpProjectId.Trim()) {
+        return $true
+    }
+    return ($GcpProjectId.Trim() -match '^[A-Za-z0-9][A-Za-z0-9.:-]*$')
+}
+
+function Test-HasProperty {
+    param(
+        [AllowNull()]$InputObject,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    if ($null -eq $InputObject) {
+        return $false
+    }
+    return ($null -ne $InputObject.PSObject.Properties[$Name])
+}
+
+function Get-LastMatchingLine {
+    param(
+        [AllowNull()][object[]]$Lines,
+        [Parameter(Mandatory = $true)][string]$Pattern
+    )
+
+    if ($null -eq $Lines) {
+        return $null
+    }
+    for ($index = $Lines.Count - 1; $index -ge 0; $index--) {
+        $line = [string]$Lines[$index]
+        if ($line -match $Pattern) {
+            return $line
+        }
+    }
+    return $null
+}
+
 function Read-ConfigFromPath {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -152,22 +220,8 @@ function Save-Config {
     if (-not $targetPath) {
         $targetPath = $script:ConfigPath
     }
-    $directory = Split-Path -Parent $targetPath
-    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
     $json = $Config | ConvertTo-Json -Depth 4
-    $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
-    try {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($tempPath, $json, $utf8NoBom)
-        Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
-    }
-    finally {
-        if (Test-Path -LiteralPath $tempPath) {
-            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-        }
-    }
+    Write-AtomicTextFile -Path $targetPath -Content $json
 }
 
 function Get-StartupCommand {
@@ -409,9 +463,17 @@ function Add-LocalLogLine {
         try {
             Initialize-LogFile
             $script:LogInitializedPath = $script:LogPath
+            $script:LogLinesSinceRotateCheck = 0
         }
         catch { }
     }
+    elseif ([int]$script:LogLinesSinceRotateCheck -ge 64) {
+        # Rotation is also re-checked while a single long-running tray or sync
+        # process keeps writing, not only when the log is first opened.
+        $script:LogLinesSinceRotateCheck = 0
+        try { Initialize-LogFile } catch { }
+    }
+    $script:LogLinesSinceRotateCheck = [int]$script:LogLinesSinceRotateCheck + 1
 
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($Line + [System.Environment]::NewLine)
 

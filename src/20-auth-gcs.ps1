@@ -710,6 +710,31 @@ function Get-JwtSignatureBytes {
     }
 }
 
+function New-HttpErrorInfo {
+    param(
+        [AllowNull()]$ErrorRecord = $null,
+        [AllowEmptyString()][string]$Message = '',
+        [int]$StatusCode = 0
+    )
+
+    if (-not $Message -and $null -ne $ErrorRecord) {
+        try {
+            $Message = [string]$ErrorRecord.Exception.Message
+        }
+        catch {
+            $Message = ''
+        }
+    }
+    if (-not $Message) {
+        $Message = 'The request failed.'
+    }
+    return [pscustomobject]@{
+        StatusCode = $StatusCode
+        Message    = $Message
+        RetryAfter = ''
+    }
+}
+
 function Get-ApiErrorInfo {
     param([Parameter(Mandatory = $true)]$ErrorRecord)
 
@@ -1228,11 +1253,7 @@ function Invoke-OAuthTokenRequest {
             $errorInfo = Get-HttpResponseErrorInfo -Response $response
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
@@ -1240,7 +1261,7 @@ function Invoke-OAuthTokenRequest {
             if ($request) { try { $request.Dispose() } catch { } }
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Google authentication request failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Google authentication request failed.'
         }
         if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
             $retryDelaySec = Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter
@@ -1372,18 +1393,14 @@ function Invoke-GcsJsonRequest {
             $errorInfo = Get-HttpResponseErrorInfo -Response $response
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
             if ($request) { try { $request.Dispose() } catch { } }
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Cloud Storage request failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Cloud Storage request failed.'
         }
         if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
             [void](Get-AuthToken -ForceRefresh)
@@ -1432,11 +1449,7 @@ function New-GcsResumableSession {
                     $sessionUri = $location
                 }
                 else {
-                    $errorInfo = [pscustomobject]@{
-                        StatusCode = 0
-                        Message    = 'The resumable upload session did not return a Location header.'
-                        RetryAfter = ''
-                    }
+                    $errorInfo = New-HttpErrorInfo -Message 'The resumable upload session did not return a Location header.'
                 }
             }
             else {
@@ -1444,11 +1457,7 @@ function New-GcsResumableSession {
             }
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
@@ -1459,7 +1468,7 @@ function New-GcsResumableSession {
             break
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload session creation failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Upload session creation failed.'
         }
         if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
             $forceRefresh = $true

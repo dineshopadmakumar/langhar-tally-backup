@@ -233,6 +233,7 @@ $script:HashCacheDirty = $false
 $script:RemoteVerifyIntervalHours = 24
 $script:LogMaxBytes = [long](5 * 1024 * 1024)
 $script:LogInitializedPath = ''
+$script:LogLinesSinceRotateCheck = 0
 $script:CloudLoggingActive = $true
 $script:CloudLoggingBatchTimeoutSec = 10
 $script:CloudLogFlushBudgetSeconds = 20

@@ -13,10 +13,6 @@ function Write-SyncResultFile {
     }
     try {
         $targetPath = $Path.Trim()
-        $directory = Split-Path -Parent $targetPath
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
         $fileCountValue = $null
         if ($null -ne $FileCount) {
             $fileCountValue = [int]$FileCount
@@ -29,17 +25,7 @@ function Write-SyncResultFile {
             CompanyName = [string]$CompanyName
             TimestampUtc = [DateTime]::UtcNow.ToString('o')
         } | ConvertTo-Json -Depth 4
-        $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
-        try {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($tempPath, $payload, $utf8NoBom)
-            Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
-        }
-        finally {
-            if (Test-Path -LiteralPath $tempPath) {
-                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-            }
-        }
+        Write-AtomicTextFile -Path $targetPath -Content $payload
     }
     catch { }
 }
@@ -102,11 +88,7 @@ function Send-GcsFile {
                 $errorInfo = Get-HttpResponseErrorInfo -Response $response
             }
             catch {
-                $errorInfo = [pscustomobject]@{
-                    StatusCode = 0
-                    Message    = $_.Exception.Message
-                    RetryAfter = ''
-                }
+                $errorInfo = New-HttpErrorInfo -ErrorRecord $_
             }
             finally {
                 if ($response) { try { $response.Dispose() } catch { } }
@@ -115,7 +97,7 @@ function Send-GcsFile {
                 if ($request) { try { $request.Dispose() } catch { } }
             }
             if ($null -eq $errorInfo) {
-                $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+                $errorInfo = New-HttpErrorInfo -Message 'Upload failed with no response.'
             }
             if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
                 $forceRefresh = $true
@@ -190,11 +172,7 @@ function Send-GcsFile {
                         $fullRangeWait = $true
                         $fullRangeConfirmCount++
                         if ($fullRangeConfirmCount -ge $maxNoProgressAttempts) {
-                            $fatalError = [pscustomobject]@{
-                                StatusCode = 0
-                                Message    = 'The resumable upload did not complete.'
-                                RetryAfter = ''
-                            }
+                            $fatalError = New-HttpErrorInfo -Message 'The resumable upload did not complete.'
                         }
                     }
                     else {
@@ -207,11 +185,7 @@ function Send-GcsFile {
                 }
             }
             catch {
-                $errorInfo = [pscustomobject]@{
-                    StatusCode = 0
-                    Message    = $_.Exception.Message
-                    RetryAfter = ''
-                }
+                $errorInfo = New-HttpErrorInfo -ErrorRecord $_
             }
             finally {
                 if ($response) { try { $response.Dispose() } catch { } }
@@ -264,11 +238,7 @@ function Send-GcsFile {
                             $fullRangeWait = $true
                             $fullRangeConfirmCount = 1
                             if ($fullRangeConfirmCount -ge $maxNoProgressAttempts) {
-                                $fatalError = [pscustomobject]@{
-                                    StatusCode = 0
-                                    Message    = 'The resumable upload did not complete.'
-                                    RetryAfter = ''
-                                }
+                                $fatalError = New-HttpErrorInfo -Message 'The resumable upload did not complete.'
                             }
                         }
                         else {
@@ -286,11 +256,7 @@ function Send-GcsFile {
                 }
             }
             catch {
-                $errorInfo = [pscustomobject]@{
-                    StatusCode = 0
-                    Message    = $_.Exception.Message
-                    RetryAfter = ''
-                }
+                $errorInfo = New-HttpErrorInfo -ErrorRecord $_
             }
             finally {
                 if ($response) { try { $response.Dispose() } catch { } }
@@ -428,7 +394,7 @@ function New-GcsSmallUploadContext {
         if ($content) { try { $content.Dispose() } catch { } }
         if ($fileStream) { try { $fileStream.Dispose() } catch { } }
         if ($cts) { try { $cts.Dispose() } catch { } }
-        $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $exception.Message; RetryAfter = '' }
+        $errorInfo = New-HttpErrorInfo -Message $exception.Message
         if ($fatalMessage) {
             $errorInfo | Add-Member -NotePropertyName FatalMessage -NotePropertyValue $fatalMessage
         }
@@ -456,7 +422,7 @@ function Complete-GcsSmallUploadContext {
                 $errorInfo = $Context.ErrorInfo
             }
             else {
-                $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+                $errorInfo = New-HttpErrorInfo -Message 'Upload failed with no response.'
             }
         }
         elseif ($Context.Task.IsFaulted) {
@@ -471,10 +437,10 @@ function Complete-GcsSmallUploadContext {
                 }
             }
             catch { }
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $message; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message $message
         }
         elseif ($Context.Task.IsCanceled) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'The upload request timed out or was canceled.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'The upload request timed out or was canceled.'
         }
         else {
             $response = $Context.Task.GetAwaiter().GetResult()
@@ -489,7 +455,7 @@ function Complete-GcsSmallUploadContext {
         }
     }
     catch {
-        $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $_.Exception.Message; RetryAfter = '' }
+        $errorInfo = New-HttpErrorInfo -ErrorRecord $_
     }
     finally {
         if ($response) { try { $response.Dispose() } catch { } }
@@ -535,6 +501,7 @@ function Get-GcsLargeUploadBootstrapScript {
         'Invoke-OAuthTokenRequest',
         'Get-AuthToken',
         'New-GcsResumableSession',
+        'New-HttpErrorInfo',
         'Initialize-LogFile',
         'Add-LocalLogLine',
         'Write-LocalLogWarning',
@@ -1060,22 +1027,8 @@ function Save-LocalMd5Cache {
             Entries = @($entryList.ToArray())
         }
         $json = $document | ConvertTo-Json -Depth 5
-        $directory = Split-Path -Parent $Path
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
-        $tempPath = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
-        try {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($tempPath, $json, $utf8NoBom)
-            Move-Item -LiteralPath $tempPath -Destination $Path -Force
-            $script:HashCacheDirty = $false
-        }
-        finally {
-            if (Test-Path -LiteralPath $tempPath) {
-                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-            }
-        }
+        Write-AtomicTextFile -Path $Path -Content $json
+        $script:HashCacheDirty = $false
     }
     catch {
         Write-LocalLogWarning ("Could not save MD5 cache '{0}': {1}" -f $Path, $_.Exception.Message)
@@ -1347,6 +1300,36 @@ function Get-VersionNameParts {
     return [pscustomobject]@{ Prefix = ('{0}-' -f $baseName); Extension = $extension }
 }
 
+function Get-VersionedLeafObjectName {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$FolderPath,
+        [Parameter(Mandatory = $true)][string]$Prefix,
+        [AllowEmptyString()][string]$Extension = '',
+        [Parameter(Mandatory = $true)][string]$Leaf
+    )
+
+    if (-not $Leaf.StartsWith($Prefix, [System.StringComparison]::Ordinal)) {
+        return ''
+    }
+    if ($Extension -and -not $Leaf.EndsWith($Extension, [System.StringComparison]::Ordinal)) {
+        return ''
+    }
+    if ($Leaf.Length -le ($Prefix.Length + $Extension.Length)) {
+        return ''
+    }
+    $suffixLength = $Leaf.Length - $Prefix.Length - $Extension.Length
+    $versionSuffixPart = $Leaf.Substring($Prefix.Length, $suffixLength)
+    # Timestamped names (yyyyMMdd-HHmmss with an optional -N collision
+    # counter) and legacy content-hash names (12 or 32 hex digits).
+    if ($versionSuffixPart -notmatch '^(\d{8}-\d{6}(-\d+)?|[0-9a-f]{12}|[0-9a-f]{32})$') {
+        return ''
+    }
+    if ($FolderPath) {
+        return ('{0}/{1}' -f $FolderPath, $Leaf)
+    }
+    return $Leaf
+}
+
 function Get-VersionedObjectNames {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$FolderPath,
@@ -1360,27 +1343,47 @@ function Get-VersionedObjectNames {
     }
     $parts = Get-VersionNameParts -FileName $FileName
     foreach ($leaf in $FolderLeaves) {
-        if (-not $leaf.StartsWith($parts.Prefix, [System.StringComparison]::Ordinal)) {
-            continue
+        $objectName = Get-VersionedLeafObjectName -FolderPath $FolderPath -Prefix $parts.Prefix -Extension $parts.Extension -Leaf $leaf
+        if ($objectName) {
+            [void]$names.Add($objectName)
         }
-        if ($parts.Extension -and -not $leaf.EndsWith($parts.Extension, [System.StringComparison]::Ordinal)) {
-            continue
-        }
-        if ($leaf.Length -le ($parts.Prefix.Length + $parts.Extension.Length)) {
-            continue
-        }
-        $suffixLength = $leaf.Length - $parts.Prefix.Length - $parts.Extension.Length
-        $versionSuffixPart = $leaf.Substring($parts.Prefix.Length, $suffixLength)
-        # Timestamped names (yyyyMMdd-HHmmss with an optional -N collision
-        # counter) and legacy content-hash names (12 or 32 hex digits).
-        if ($versionSuffixPart -notmatch '^(\d{8}-\d{6}(-\d+)?|[0-9a-f]{12}|[0-9a-f]{32})$') {
-            continue
-        }
-        if ($FolderPath) {
-            [void]$names.Add(('{0}/{1}' -f $FolderPath, $leaf))
+    }
+    return @($names.ToArray())
+}
+
+function Get-VersionedObjectNamesFromSortedLeaves {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$FolderPath,
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [AllowNull()][string[]]$SortedLeaves
+    )
+
+    $names = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $SortedLeaves -or $SortedLeaves.Length -eq 0) {
+        return @()
+    }
+    $parts = Get-VersionNameParts -FileName $FileName
+    # Lower-bound binary search for the first leaf at or after the version
+    # prefix so a folder with many objects is not rescanned for every file.
+    $low = 0
+    $high = $SortedLeaves.Length
+    while ($low -lt $high) {
+        $mid = [int](($low + $high) / 2)
+        if ([System.StringComparer]::Ordinal.Compare($SortedLeaves[$mid], $parts.Prefix) -lt 0) {
+            $low = $mid + 1
         }
         else {
-            [void]$names.Add($leaf)
+            $high = $mid
+        }
+    }
+    for ($index = $low; $index -lt $SortedLeaves.Length; $index++) {
+        $leaf = $SortedLeaves[$index]
+        if (-not $leaf.StartsWith($parts.Prefix, [System.StringComparison]::Ordinal)) {
+            break
+        }
+        $objectName = Get-VersionedLeafObjectName -FolderPath $FolderPath -Prefix $parts.Prefix -Extension $parts.Extension -Leaf $leaf
+        if ($objectName) {
+            [void]$names.Add($objectName)
         }
     }
     return @($names.ToArray())
@@ -1452,6 +1455,22 @@ function Add-GcsExistingObjects {
     }
 }
 
+function Get-LocalHashForPlanEntry {
+    param(
+        [Parameter(Mandatory = $true)]$Entry,
+        [AllowEmptyString()][string]$RelativePath = '',
+        [Parameter(Mandatory = $true)][System.Collections.Generic.Dictionary[string,object]]$Cache,
+        [int]$RevalidateDays = 30,
+        [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$PrecomputedHashes = $null
+    )
+
+    if ($RelativePath) {
+        return (Get-LocalFileMd5InfoCached -Path $Entry.File.FullName -RelativePath $RelativePath `
+            -Cache $Cache -RevalidateDays $RevalidateDays -PrecomputedHashes $PrecomputedHashes)
+    }
+    return (Get-LocalFileMd5Info -Path $Entry.File.FullName)
+}
+
 function New-GcsMirrorUploadPlan {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
@@ -1508,6 +1527,13 @@ function New-GcsMirrorUploadPlan {
             }
             [void]$existingLeafsByFolder[$existingFolder].Add($existingLeaf)
         }
+        # Sorted per-folder leaf index for binary-search lookups during planning.
+        $existingSortedLeafsByFolder = New-Object 'System.Collections.Generic.Dictionary[string,string[]]' -ArgumentList ([System.StringComparer]::Ordinal)
+        foreach ($folderKey in @($existingLeafsByFolder.Keys)) {
+            $sortedLeaves = $existingLeafsByFolder[$folderKey].ToArray()
+            [System.Array]::Sort($sortedLeaves, [System.Collections.IComparer][System.StringComparer]::Ordinal)
+            $existingSortedLeafsByFolder[$folderKey] = $sortedLeaves
+        }
         if ($null -ne $hashJob) {
             # Hashes are only compared against files that already have an object
             # in the bucket (base name, timestamped version or legacy hash name).
@@ -1522,10 +1548,10 @@ function New-GcsMirrorUploadPlan {
                 if ($candidate.FolderPath -and $candidate.FileName) {
                     $candidateFolderPath = [string]$candidate.FolderPath
                     $candidateLeaves = $null
-                    if ($existingLeafsByFolder.ContainsKey($candidateFolderPath)) {
-                        $candidateLeaves = $existingLeafsByFolder[$candidateFolderPath]
+                    if ($existingSortedLeafsByFolder.ContainsKey($candidateFolderPath)) {
+                        $candidateLeaves = $existingSortedLeafsByFolder[$candidateFolderPath]
                     }
-                    if (@(Get-VersionedObjectNames -FolderPath $candidateFolderPath -FileName ([string]$candidate.FileName) -FolderLeaves $candidateLeaves).Count -gt 0) {
+                    if (@(Get-VersionedObjectNamesFromSortedLeaves -FolderPath $candidateFolderPath -FileName ([string]$candidate.FileName) -SortedLeaves $candidateLeaves).Count -gt 0) {
                         $hashNeeded = $true
                         break
                     }
@@ -1566,13 +1592,7 @@ function New-GcsMirrorUploadPlan {
         $localHash = $null
         if ($hasBaseObject) {
             $baseObject = $existing[$baseObjectName]
-            if ($relativePath) {
-                $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
-                    -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
-            }
-            else {
-                $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
-            }
+            $localHash = Get-LocalHashForPlanEntry -Entry $entry -RelativePath $relativePath -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
             $remoteHash = ''
             if ($baseObject.PSObject.Properties['Md5Hash'] -and $baseObject.Md5Hash) {
                 $remoteHash = [string]$baseObject.Md5Hash
@@ -1591,19 +1611,13 @@ function New-GcsMirrorUploadPlan {
         # timestamped or legacy content-hashed version name. Reuse it instead of
         # uploading the same bytes again.
         $folderLeaves = $null
-        if ($existingLeafsByFolder.ContainsKey($entryFolderPath)) {
-            $folderLeaves = $existingLeafsByFolder[$entryFolderPath]
+        if ($existingSortedLeafsByFolder.ContainsKey($entryFolderPath)) {
+            $folderLeaves = $existingSortedLeafsByFolder[$entryFolderPath]
         }
-        $versionObjectNames = @(Get-VersionedObjectNames -FolderPath $entryFolderPath -FileName $entry.FileName -FolderLeaves $folderLeaves)
+        $versionObjectNames = @(Get-VersionedObjectNamesFromSortedLeaves -FolderPath $entryFolderPath -FileName $entry.FileName -SortedLeaves $folderLeaves)
         if ($versionObjectNames.Count -gt 0) {
             if ($null -eq $localHash) {
-                if ($relativePath) {
-                    $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
-                        -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
-                }
-                else {
-                    $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
-                }
+                $localHash = Get-LocalHashForPlanEntry -Entry $entry -RelativePath $relativePath -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
             }
             $alreadyUploaded = $false
             foreach ($existingVersionObjectName in $versionObjectNames) {
@@ -1641,13 +1655,7 @@ function New-GcsMirrorUploadPlan {
                 break
             }
             if ($null -eq $localHash) {
-                if ($relativePath) {
-                    $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
-                        -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
-                }
-                else {
-                    $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
-                }
+                $localHash = Get-LocalHashForPlanEntry -Entry $entry -RelativePath $relativePath -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
             }
             $existingCandidate = $existing[$candidateObjectName]
             $candidateHash = ''
@@ -1739,6 +1747,10 @@ function Send-GcsUploadBatch {
     $currentToken = $null
     $tokenRefreshNeeded = $false
     $fatalMessage = ''
+    # Reused wait lists so the upload poll loop does not allocate every pass.
+    $smallTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+    $largeWaitHandles = New-Object System.Collections.Generic.List[System.Threading.WaitHandle]
+    $cleanupTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
 
     # Large uploads share a fixed pool of runspaces. Each worker injects the
     # helper functions once and then uploads every file assigned to it. The
@@ -1820,7 +1832,7 @@ function Send-GcsUploadBatch {
                 }
                 $errorInfo = $outcome.ErrorInfo
                 if ($null -eq $errorInfo) {
-                    $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+                    $errorInfo = New-HttpErrorInfo -Message 'Upload failed with no response.'
                 }
                 if ($errorInfo.PSObject.Properties['FatalMessage'] -and $errorInfo.FatalMessage) {
                     $fatalMessage = [string]$errorInfo.FatalMessage
@@ -1950,7 +1962,7 @@ function Send-GcsUploadBatch {
                 }
             }
 
-            $smallTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+            $smallTasks.Clear()
             foreach ($context in $smallInFlight) {
                 if ($null -ne $context.Task -and -not $context.Task.IsCompleted) {
                     [void]$smallTasks.Add($context.Task)
@@ -1973,7 +1985,7 @@ function Send-GcsUploadBatch {
                 continue
             }
 
-            $largeWaitHandles = New-Object System.Collections.Generic.List[System.Threading.WaitHandle]
+            $largeWaitHandles.Clear()
             foreach ($entry in $largeActive) {
                 if ($null -ne $entry.AsyncResult) {
                     [void]$largeWaitHandles.Add($entry.AsyncResult.AsyncWaitHandle)
@@ -2024,7 +2036,7 @@ function Send-GcsUploadBatch {
             }
             $deadline = [DateTime]::UtcNow.AddSeconds(10)
             while ([DateTime]::UtcNow -lt $deadline) {
-                $cleanupTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+                $cleanupTasks.Clear()
                 foreach ($context in $smallInFlight) {
                     if ($null -ne $context.Task -and -not $context.Task.IsCompleted) {
                         [void]$cleanupTasks.Add($context.Task)

@@ -233,6 +233,7 @@ $script:HashCacheDirty = $false
 $script:RemoteVerifyIntervalHours = 24
 $script:LogMaxBytes = [long](5 * 1024 * 1024)
 $script:LogInitializedPath = ''
+$script:LogLinesSinceRotateCheck = 0
 $script:CloudLoggingActive = $true
 $script:CloudLoggingBatchTimeoutSec = 10
 $script:CloudLogFlushBudgetSeconds = 20
@@ -370,6 +371,74 @@ function ConvertTo-ClampedInt {
     return $Default
 }
 
+function Write-AtomicTextFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content
+    )
+
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    $tempPath = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
+    try {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tempPath, $Content, $utf8NoBom)
+        Move-Item -LiteralPath $tempPath -Destination $Path -Force
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-BucketUri {
+    param([AllowEmptyString()][string]$BucketUri = '')
+
+    return ($BucketUri -match '^gs://[^/]+(/.*)?$')
+}
+
+function Test-GcpProjectId {
+    param([AllowEmptyString()][string]$GcpProjectId = '')
+
+    if (-not $GcpProjectId -or -not $GcpProjectId.Trim()) {
+        return $true
+    }
+    return ($GcpProjectId.Trim() -match '^[A-Za-z0-9][A-Za-z0-9.:-]*$')
+}
+
+function Test-HasProperty {
+    param(
+        [AllowNull()]$InputObject,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    if ($null -eq $InputObject) {
+        return $false
+    }
+    return ($null -ne $InputObject.PSObject.Properties[$Name])
+}
+
+function Get-LastMatchingLine {
+    param(
+        [AllowNull()][object[]]$Lines,
+        [Parameter(Mandatory = $true)][string]$Pattern
+    )
+
+    if ($null -eq $Lines) {
+        return $null
+    }
+    for ($index = $Lines.Count - 1; $index -ge 0; $index--) {
+        $line = [string]$Lines[$index]
+        if ($line -match $Pattern) {
+            return $line
+        }
+    }
+    return $null
+}
+
 function Read-ConfigFromPath {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -439,22 +508,8 @@ function Save-Config {
     if (-not $targetPath) {
         $targetPath = $script:ConfigPath
     }
-    $directory = Split-Path -Parent $targetPath
-    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
     $json = $Config | ConvertTo-Json -Depth 4
-    $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
-    try {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($tempPath, $json, $utf8NoBom)
-        Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
-    }
-    finally {
-        if (Test-Path -LiteralPath $tempPath) {
-            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-        }
-    }
+    Write-AtomicTextFile -Path $targetPath -Content $json
 }
 
 function Get-StartupCommand {
@@ -696,9 +751,17 @@ function Add-LocalLogLine {
         try {
             Initialize-LogFile
             $script:LogInitializedPath = $script:LogPath
+            $script:LogLinesSinceRotateCheck = 0
         }
         catch { }
     }
+    elseif ([int]$script:LogLinesSinceRotateCheck -ge 64) {
+        # Rotation is also re-checked while a single long-running tray or sync
+        # process keeps writing, not only when the log is first opened.
+        $script:LogLinesSinceRotateCheck = 0
+        try { Initialize-LogFile } catch { }
+    }
+    $script:LogLinesSinceRotateCheck = [int]$script:LogLinesSinceRotateCheck + 1
 
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($Line + [System.Environment]::NewLine)
 
@@ -1664,6 +1727,31 @@ function Get-JwtSignatureBytes {
     }
 }
 
+function New-HttpErrorInfo {
+    param(
+        [AllowNull()]$ErrorRecord = $null,
+        [AllowEmptyString()][string]$Message = '',
+        [int]$StatusCode = 0
+    )
+
+    if (-not $Message -and $null -ne $ErrorRecord) {
+        try {
+            $Message = [string]$ErrorRecord.Exception.Message
+        }
+        catch {
+            $Message = ''
+        }
+    }
+    if (-not $Message) {
+        $Message = 'The request failed.'
+    }
+    return [pscustomobject]@{
+        StatusCode = $StatusCode
+        Message    = $Message
+        RetryAfter = ''
+    }
+}
+
 function Get-ApiErrorInfo {
     param([Parameter(Mandatory = $true)]$ErrorRecord)
 
@@ -2182,11 +2270,7 @@ function Invoke-OAuthTokenRequest {
             $errorInfo = Get-HttpResponseErrorInfo -Response $response
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
@@ -2194,7 +2278,7 @@ function Invoke-OAuthTokenRequest {
             if ($request) { try { $request.Dispose() } catch { } }
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Google authentication request failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Google authentication request failed.'
         }
         if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
             $retryDelaySec = Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter
@@ -2326,18 +2410,14 @@ function Invoke-GcsJsonRequest {
             $errorInfo = Get-HttpResponseErrorInfo -Response $response
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
             if ($request) { try { $request.Dispose() } catch { } }
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Cloud Storage request failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Cloud Storage request failed.'
         }
         if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
             [void](Get-AuthToken -ForceRefresh)
@@ -2386,11 +2466,7 @@ function New-GcsResumableSession {
                     $sessionUri = $location
                 }
                 else {
-                    $errorInfo = [pscustomobject]@{
-                        StatusCode = 0
-                        Message    = 'The resumable upload session did not return a Location header.'
-                        RetryAfter = ''
-                    }
+                    $errorInfo = New-HttpErrorInfo -Message 'The resumable upload session did not return a Location header.'
                 }
             }
             else {
@@ -2398,11 +2474,7 @@ function New-GcsResumableSession {
             }
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
@@ -2413,7 +2485,7 @@ function New-GcsResumableSession {
             break
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload session creation failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Upload session creation failed.'
         }
         if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
             $forceRefresh = $true
@@ -2444,10 +2516,6 @@ function Write-SyncResultFile {
     }
     try {
         $targetPath = $Path.Trim()
-        $directory = Split-Path -Parent $targetPath
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
         $fileCountValue = $null
         if ($null -ne $FileCount) {
             $fileCountValue = [int]$FileCount
@@ -2460,17 +2528,7 @@ function Write-SyncResultFile {
             CompanyName = [string]$CompanyName
             TimestampUtc = [DateTime]::UtcNow.ToString('o')
         } | ConvertTo-Json -Depth 4
-        $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
-        try {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($tempPath, $payload, $utf8NoBom)
-            Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
-        }
-        finally {
-            if (Test-Path -LiteralPath $tempPath) {
-                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-            }
-        }
+        Write-AtomicTextFile -Path $targetPath -Content $payload
     }
     catch { }
 }
@@ -2533,11 +2591,7 @@ function Send-GcsFile {
                 $errorInfo = Get-HttpResponseErrorInfo -Response $response
             }
             catch {
-                $errorInfo = [pscustomobject]@{
-                    StatusCode = 0
-                    Message    = $_.Exception.Message
-                    RetryAfter = ''
-                }
+                $errorInfo = New-HttpErrorInfo -ErrorRecord $_
             }
             finally {
                 if ($response) { try { $response.Dispose() } catch { } }
@@ -2546,7 +2600,7 @@ function Send-GcsFile {
                 if ($request) { try { $request.Dispose() } catch { } }
             }
             if ($null -eq $errorInfo) {
-                $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+                $errorInfo = New-HttpErrorInfo -Message 'Upload failed with no response.'
             }
             if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
                 $forceRefresh = $true
@@ -2621,11 +2675,7 @@ function Send-GcsFile {
                         $fullRangeWait = $true
                         $fullRangeConfirmCount++
                         if ($fullRangeConfirmCount -ge $maxNoProgressAttempts) {
-                            $fatalError = [pscustomobject]@{
-                                StatusCode = 0
-                                Message    = 'The resumable upload did not complete.'
-                                RetryAfter = ''
-                            }
+                            $fatalError = New-HttpErrorInfo -Message 'The resumable upload did not complete.'
                         }
                     }
                     else {
@@ -2638,11 +2688,7 @@ function Send-GcsFile {
                 }
             }
             catch {
-                $errorInfo = [pscustomobject]@{
-                    StatusCode = 0
-                    Message    = $_.Exception.Message
-                    RetryAfter = ''
-                }
+                $errorInfo = New-HttpErrorInfo -ErrorRecord $_
             }
             finally {
                 if ($response) { try { $response.Dispose() } catch { } }
@@ -2695,11 +2741,7 @@ function Send-GcsFile {
                             $fullRangeWait = $true
                             $fullRangeConfirmCount = 1
                             if ($fullRangeConfirmCount -ge $maxNoProgressAttempts) {
-                                $fatalError = [pscustomobject]@{
-                                    StatusCode = 0
-                                    Message    = 'The resumable upload did not complete.'
-                                    RetryAfter = ''
-                                }
+                                $fatalError = New-HttpErrorInfo -Message 'The resumable upload did not complete.'
                             }
                         }
                         else {
@@ -2717,11 +2759,7 @@ function Send-GcsFile {
                 }
             }
             catch {
-                $errorInfo = [pscustomobject]@{
-                    StatusCode = 0
-                    Message    = $_.Exception.Message
-                    RetryAfter = ''
-                }
+                $errorInfo = New-HttpErrorInfo -ErrorRecord $_
             }
             finally {
                 if ($response) { try { $response.Dispose() } catch { } }
@@ -2859,7 +2897,7 @@ function New-GcsSmallUploadContext {
         if ($content) { try { $content.Dispose() } catch { } }
         if ($fileStream) { try { $fileStream.Dispose() } catch { } }
         if ($cts) { try { $cts.Dispose() } catch { } }
-        $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $exception.Message; RetryAfter = '' }
+        $errorInfo = New-HttpErrorInfo -Message $exception.Message
         if ($fatalMessage) {
             $errorInfo | Add-Member -NotePropertyName FatalMessage -NotePropertyValue $fatalMessage
         }
@@ -2887,7 +2925,7 @@ function Complete-GcsSmallUploadContext {
                 $errorInfo = $Context.ErrorInfo
             }
             else {
-                $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+                $errorInfo = New-HttpErrorInfo -Message 'Upload failed with no response.'
             }
         }
         elseif ($Context.Task.IsFaulted) {
@@ -2902,10 +2940,10 @@ function Complete-GcsSmallUploadContext {
                 }
             }
             catch { }
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $message; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message $message
         }
         elseif ($Context.Task.IsCanceled) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'The upload request timed out or was canceled.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'The upload request timed out or was canceled.'
         }
         else {
             $response = $Context.Task.GetAwaiter().GetResult()
@@ -2920,7 +2958,7 @@ function Complete-GcsSmallUploadContext {
         }
     }
     catch {
-        $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = $_.Exception.Message; RetryAfter = '' }
+        $errorInfo = New-HttpErrorInfo -ErrorRecord $_
     }
     finally {
         if ($response) { try { $response.Dispose() } catch { } }
@@ -2966,6 +3004,7 @@ function Get-GcsLargeUploadBootstrapScript {
         'Invoke-OAuthTokenRequest',
         'Get-AuthToken',
         'New-GcsResumableSession',
+        'New-HttpErrorInfo',
         'Initialize-LogFile',
         'Add-LocalLogLine',
         'Write-LocalLogWarning',
@@ -3491,22 +3530,8 @@ function Save-LocalMd5Cache {
             Entries = @($entryList.ToArray())
         }
         $json = $document | ConvertTo-Json -Depth 5
-        $directory = Split-Path -Parent $Path
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
-        $tempPath = '{0}.{1}.tmp' -f $Path, [guid]::NewGuid().ToString('N')
-        try {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($tempPath, $json, $utf8NoBom)
-            Move-Item -LiteralPath $tempPath -Destination $Path -Force
-            $script:HashCacheDirty = $false
-        }
-        finally {
-            if (Test-Path -LiteralPath $tempPath) {
-                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-            }
-        }
+        Write-AtomicTextFile -Path $Path -Content $json
+        $script:HashCacheDirty = $false
     }
     catch {
         Write-LocalLogWarning ("Could not save MD5 cache '{0}': {1}" -f $Path, $_.Exception.Message)
@@ -3778,6 +3803,36 @@ function Get-VersionNameParts {
     return [pscustomobject]@{ Prefix = ('{0}-' -f $baseName); Extension = $extension }
 }
 
+function Get-VersionedLeafObjectName {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$FolderPath,
+        [Parameter(Mandatory = $true)][string]$Prefix,
+        [AllowEmptyString()][string]$Extension = '',
+        [Parameter(Mandatory = $true)][string]$Leaf
+    )
+
+    if (-not $Leaf.StartsWith($Prefix, [System.StringComparison]::Ordinal)) {
+        return ''
+    }
+    if ($Extension -and -not $Leaf.EndsWith($Extension, [System.StringComparison]::Ordinal)) {
+        return ''
+    }
+    if ($Leaf.Length -le ($Prefix.Length + $Extension.Length)) {
+        return ''
+    }
+    $suffixLength = $Leaf.Length - $Prefix.Length - $Extension.Length
+    $versionSuffixPart = $Leaf.Substring($Prefix.Length, $suffixLength)
+    # Timestamped names (yyyyMMdd-HHmmss with an optional -N collision
+    # counter) and legacy content-hash names (12 or 32 hex digits).
+    if ($versionSuffixPart -notmatch '^(\d{8}-\d{6}(-\d+)?|[0-9a-f]{12}|[0-9a-f]{32})$') {
+        return ''
+    }
+    if ($FolderPath) {
+        return ('{0}/{1}' -f $FolderPath, $Leaf)
+    }
+    return $Leaf
+}
+
 function Get-VersionedObjectNames {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$FolderPath,
@@ -3791,27 +3846,47 @@ function Get-VersionedObjectNames {
     }
     $parts = Get-VersionNameParts -FileName $FileName
     foreach ($leaf in $FolderLeaves) {
-        if (-not $leaf.StartsWith($parts.Prefix, [System.StringComparison]::Ordinal)) {
-            continue
+        $objectName = Get-VersionedLeafObjectName -FolderPath $FolderPath -Prefix $parts.Prefix -Extension $parts.Extension -Leaf $leaf
+        if ($objectName) {
+            [void]$names.Add($objectName)
         }
-        if ($parts.Extension -and -not $leaf.EndsWith($parts.Extension, [System.StringComparison]::Ordinal)) {
-            continue
-        }
-        if ($leaf.Length -le ($parts.Prefix.Length + $parts.Extension.Length)) {
-            continue
-        }
-        $suffixLength = $leaf.Length - $parts.Prefix.Length - $parts.Extension.Length
-        $versionSuffixPart = $leaf.Substring($parts.Prefix.Length, $suffixLength)
-        # Timestamped names (yyyyMMdd-HHmmss with an optional -N collision
-        # counter) and legacy content-hash names (12 or 32 hex digits).
-        if ($versionSuffixPart -notmatch '^(\d{8}-\d{6}(-\d+)?|[0-9a-f]{12}|[0-9a-f]{32})$') {
-            continue
-        }
-        if ($FolderPath) {
-            [void]$names.Add(('{0}/{1}' -f $FolderPath, $leaf))
+    }
+    return @($names.ToArray())
+}
+
+function Get-VersionedObjectNamesFromSortedLeaves {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$FolderPath,
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [AllowNull()][string[]]$SortedLeaves
+    )
+
+    $names = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $SortedLeaves -or $SortedLeaves.Length -eq 0) {
+        return @()
+    }
+    $parts = Get-VersionNameParts -FileName $FileName
+    # Lower-bound binary search for the first leaf at or after the version
+    # prefix so a folder with many objects is not rescanned for every file.
+    $low = 0
+    $high = $SortedLeaves.Length
+    while ($low -lt $high) {
+        $mid = [int](($low + $high) / 2)
+        if ([System.StringComparer]::Ordinal.Compare($SortedLeaves[$mid], $parts.Prefix) -lt 0) {
+            $low = $mid + 1
         }
         else {
-            [void]$names.Add($leaf)
+            $high = $mid
+        }
+    }
+    for ($index = $low; $index -lt $SortedLeaves.Length; $index++) {
+        $leaf = $SortedLeaves[$index]
+        if (-not $leaf.StartsWith($parts.Prefix, [System.StringComparison]::Ordinal)) {
+            break
+        }
+        $objectName = Get-VersionedLeafObjectName -FolderPath $FolderPath -Prefix $parts.Prefix -Extension $parts.Extension -Leaf $leaf
+        if ($objectName) {
+            [void]$names.Add($objectName)
         }
     }
     return @($names.ToArray())
@@ -3883,6 +3958,22 @@ function Add-GcsExistingObjects {
     }
 }
 
+function Get-LocalHashForPlanEntry {
+    param(
+        [Parameter(Mandatory = $true)]$Entry,
+        [AllowEmptyString()][string]$RelativePath = '',
+        [Parameter(Mandatory = $true)][System.Collections.Generic.Dictionary[string,object]]$Cache,
+        [int]$RevalidateDays = 30,
+        [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$PrecomputedHashes = $null
+    )
+
+    if ($RelativePath) {
+        return (Get-LocalFileMd5InfoCached -Path $Entry.File.FullName -RelativePath $RelativePath `
+            -Cache $Cache -RevalidateDays $RevalidateDays -PrecomputedHashes $PrecomputedHashes)
+    }
+    return (Get-LocalFileMd5Info -Path $Entry.File.FullName)
+}
+
 function New-GcsMirrorUploadPlan {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
@@ -3939,6 +4030,13 @@ function New-GcsMirrorUploadPlan {
             }
             [void]$existingLeafsByFolder[$existingFolder].Add($existingLeaf)
         }
+        # Sorted per-folder leaf index for binary-search lookups during planning.
+        $existingSortedLeafsByFolder = New-Object 'System.Collections.Generic.Dictionary[string,string[]]' -ArgumentList ([System.StringComparer]::Ordinal)
+        foreach ($folderKey in @($existingLeafsByFolder.Keys)) {
+            $sortedLeaves = $existingLeafsByFolder[$folderKey].ToArray()
+            [System.Array]::Sort($sortedLeaves, [System.Collections.IComparer][System.StringComparer]::Ordinal)
+            $existingSortedLeafsByFolder[$folderKey] = $sortedLeaves
+        }
         if ($null -ne $hashJob) {
             # Hashes are only compared against files that already have an object
             # in the bucket (base name, timestamped version or legacy hash name).
@@ -3953,10 +4051,10 @@ function New-GcsMirrorUploadPlan {
                 if ($candidate.FolderPath -and $candidate.FileName) {
                     $candidateFolderPath = [string]$candidate.FolderPath
                     $candidateLeaves = $null
-                    if ($existingLeafsByFolder.ContainsKey($candidateFolderPath)) {
-                        $candidateLeaves = $existingLeafsByFolder[$candidateFolderPath]
+                    if ($existingSortedLeafsByFolder.ContainsKey($candidateFolderPath)) {
+                        $candidateLeaves = $existingSortedLeafsByFolder[$candidateFolderPath]
                     }
-                    if (@(Get-VersionedObjectNames -FolderPath $candidateFolderPath -FileName ([string]$candidate.FileName) -FolderLeaves $candidateLeaves).Count -gt 0) {
+                    if (@(Get-VersionedObjectNamesFromSortedLeaves -FolderPath $candidateFolderPath -FileName ([string]$candidate.FileName) -SortedLeaves $candidateLeaves).Count -gt 0) {
                         $hashNeeded = $true
                         break
                     }
@@ -3997,13 +4095,7 @@ function New-GcsMirrorUploadPlan {
         $localHash = $null
         if ($hasBaseObject) {
             $baseObject = $existing[$baseObjectName]
-            if ($relativePath) {
-                $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
-                    -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
-            }
-            else {
-                $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
-            }
+            $localHash = Get-LocalHashForPlanEntry -Entry $entry -RelativePath $relativePath -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
             $remoteHash = ''
             if ($baseObject.PSObject.Properties['Md5Hash'] -and $baseObject.Md5Hash) {
                 $remoteHash = [string]$baseObject.Md5Hash
@@ -4022,19 +4114,13 @@ function New-GcsMirrorUploadPlan {
         # timestamped or legacy content-hashed version name. Reuse it instead of
         # uploading the same bytes again.
         $folderLeaves = $null
-        if ($existingLeafsByFolder.ContainsKey($entryFolderPath)) {
-            $folderLeaves = $existingLeafsByFolder[$entryFolderPath]
+        if ($existingSortedLeafsByFolder.ContainsKey($entryFolderPath)) {
+            $folderLeaves = $existingSortedLeafsByFolder[$entryFolderPath]
         }
-        $versionObjectNames = @(Get-VersionedObjectNames -FolderPath $entryFolderPath -FileName $entry.FileName -FolderLeaves $folderLeaves)
+        $versionObjectNames = @(Get-VersionedObjectNamesFromSortedLeaves -FolderPath $entryFolderPath -FileName $entry.FileName -SortedLeaves $folderLeaves)
         if ($versionObjectNames.Count -gt 0) {
             if ($null -eq $localHash) {
-                if ($relativePath) {
-                    $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
-                        -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
-                }
-                else {
-                    $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
-                }
+                $localHash = Get-LocalHashForPlanEntry -Entry $entry -RelativePath $relativePath -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
             }
             $alreadyUploaded = $false
             foreach ($existingVersionObjectName in $versionObjectNames) {
@@ -4072,13 +4158,7 @@ function New-GcsMirrorUploadPlan {
                 break
             }
             if ($null -eq $localHash) {
-                if ($relativePath) {
-                    $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
-                        -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
-                }
-                else {
-                    $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
-                }
+                $localHash = Get-LocalHashForPlanEntry -Entry $entry -RelativePath $relativePath -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
             }
             $existingCandidate = $existing[$candidateObjectName]
             $candidateHash = ''
@@ -4170,6 +4250,10 @@ function Send-GcsUploadBatch {
     $currentToken = $null
     $tokenRefreshNeeded = $false
     $fatalMessage = ''
+    # Reused wait lists so the upload poll loop does not allocate every pass.
+    $smallTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+    $largeWaitHandles = New-Object System.Collections.Generic.List[System.Threading.WaitHandle]
+    $cleanupTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
 
     # Large uploads share a fixed pool of runspaces. Each worker injects the
     # helper functions once and then uploads every file assigned to it. The
@@ -4251,7 +4335,7 @@ function Send-GcsUploadBatch {
                 }
                 $errorInfo = $outcome.ErrorInfo
                 if ($null -eq $errorInfo) {
-                    $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+                    $errorInfo = New-HttpErrorInfo -Message 'Upload failed with no response.'
                 }
                 if ($errorInfo.PSObject.Properties['FatalMessage'] -and $errorInfo.FatalMessage) {
                     $fatalMessage = [string]$errorInfo.FatalMessage
@@ -4381,7 +4465,7 @@ function Send-GcsUploadBatch {
                 }
             }
 
-            $smallTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+            $smallTasks.Clear()
             foreach ($context in $smallInFlight) {
                 if ($null -ne $context.Task -and -not $context.Task.IsCompleted) {
                     [void]$smallTasks.Add($context.Task)
@@ -4404,7 +4488,7 @@ function Send-GcsUploadBatch {
                 continue
             }
 
-            $largeWaitHandles = New-Object System.Collections.Generic.List[System.Threading.WaitHandle]
+            $largeWaitHandles.Clear()
             foreach ($entry in $largeActive) {
                 if ($null -ne $entry.AsyncResult) {
                     [void]$largeWaitHandles.Add($entry.AsyncResult.AsyncWaitHandle)
@@ -4455,7 +4539,7 @@ function Send-GcsUploadBatch {
             }
             $deadline = [DateTime]::UtcNow.AddSeconds(10)
             while ([DateTime]::UtcNow -lt $deadline) {
-                $cleanupTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+                $cleanupTasks.Clear()
                 foreach ($context in $smallInFlight) {
                     if ($null -ne $context.Task -and -not $context.Task.IsCompleted) {
                         [void]$cleanupTasks.Add($context.Task)
@@ -4804,11 +4888,7 @@ function Send-CloudLogEntries {
             $errorInfo = Get-HttpResponseErrorInfo -Response $response
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
@@ -4816,7 +4896,7 @@ function Send-CloudLogEntries {
             if ($request) { try { $request.Dispose() } catch { } }
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Cloud Logging request failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Cloud Logging request failed.'
         }
         if ($errorInfo.StatusCode -eq 401 -and $attempt -lt 2) {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le 0) {
@@ -4891,6 +4971,27 @@ function Invoke-CloudLoggingFlush {
     }
 }
 
+function Get-CloudLogScratchDirectory {
+    $base = ''
+    $localAppData = [string]$env:LOCALAPPDATA
+    if ($localAppData -and $localAppData.Trim()) {
+        # %LOCALAPPDATA% is per-user, unlike the shared temp directory.
+        $base = Join-Path $localAppData.Trim() 'Tally Backup\cloudlog'
+    }
+    if (-not $base) {
+        $base = Join-Path ([System.IO.Path]::GetTempPath()) 'Tally Backup cloudlog'
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) {
+            New-Item -ItemType Directory -Path $base -Force | Out-Null
+        }
+        return $base
+    }
+    catch {
+        return [System.IO.Path]::GetTempPath()
+    }
+}
+
 function Start-CloudLoggingFlushProcess {
     param([Parameter(Mandatory = $true)][object[]]$Entries)
 
@@ -4923,15 +5024,14 @@ function Start-CloudLoggingFlushProcess {
             Entries          = @($Entries)
         }
         $jobJson = $job | ConvertTo-Json -Depth 8
-        $tempRoot = [System.IO.Path]::GetTempPath()
+        $tempRoot = Get-CloudLogScratchDirectory
         $jobPath = Join-Path $tempRoot ('tally-backup-cloudlog-{0}.json' -f [guid]::NewGuid().ToString('N'))
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($jobPath, $jobJson, $utf8NoBom)
+        Write-AtomicTextFile -Path $jobPath -Content $jobJson
 
         # Run the flush from a tiny generated script that only carries the
         # helper functions it needs instead of re-parsing the full app script.
         $workerScriptPath = Join-Path $tempRoot ('tally-backup-cloudflush-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
-        [System.IO.File]::WriteAllText($workerScriptPath, (Get-CloudLogFlushWorkerScript), $utf8NoBom)
+        Write-AtomicTextFile -Path $workerScriptPath -Content (Get-CloudLogFlushWorkerScript)
 
         $workerArguments = @(
             '-NoProfile',
@@ -4959,6 +5059,12 @@ function Start-CloudLoggingFlushProcess {
         $startInfo.RedirectStandardError = $true
         $workerProcess = [System.Diagnostics.Process]::Start($startInfo)
         if ($workerProcess) {
+            # Close the parent's ends of the redirected pipes so a chatty worker
+            # can never block on a full pipe buffer. The worker writes to the
+            # log file, not to its console streams.
+            try { if ($workerProcess.StandardInput) { $workerProcess.StandardInput.Close() } } catch { }
+            try { if ($workerProcess.StandardOutput) { $workerProcess.StandardOutput.Close() } } catch { }
+            try { if ($workerProcess.StandardError) { $workerProcess.StandardError.Close() } } catch { }
             $workerPid = 0
             try { $workerPid = $workerProcess.Id } catch { }
             try { $workerProcess.Dispose() } catch { }
@@ -5002,6 +5108,7 @@ function Invoke-CloudLogFlushWorkerJob {
 
     $ProgressPreference = 'SilentlyContinue'
     $script:LogInitializedPath = ''
+    $script:LogLinesSinceRotateCheck = 0
     $script:LogMaxBytes = [long](5 * 1024 * 1024)
     $script:CloudLogBuffer = $null
     $script:CloudLogFlushed = $true
@@ -5121,6 +5228,7 @@ function Get-CloudLogFlushWorkerScript {
         'Invoke-CloudLoggingFlush',
         'Invoke-HttpClientRequest',
         'Invoke-OAuthTokenRequest',
+        'New-HttpErrorInfo',
         'Read-AuthorizedUserCredential',
         'Read-DerElement',
         'Read-GoogleCredential',
@@ -6325,6 +6433,7 @@ function Show-SettingsDialog {
         $ui.FooterPanel = $footerPanel
         $ui.BodyPanel = $bodyPanel
         $ui.BodyLayout = $bodyLayout
+        $ui.BtnSave = $btnSave
         $script:SettingsUi = $ui
 
         # Start the metadata-server probe now (non-blocking) so the Save handler
@@ -6384,11 +6493,11 @@ function Show-SettingsDialog {
                 Show-SettingsWarning -Form $dialogForm -Message 'Enter the backup folder path.' -Focus $currentUi.TxtSource
                 return
             }
-            if ($bucketText -notmatch '^gs://[^/]+(/.*)?$') {
+            if (-not (Test-BucketUri -BucketUri $bucketText)) {
                 Show-SettingsWarning -Form $dialogForm -Message 'Enter a Cloud Storage URI like gs://langhar-tally-backup. The backup folder name is added as the company folder automatically.' -Focus $currentUi.TxtBucket
                 return
             }
-            if ($projectIdText -and $projectIdText -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]*$') {
+            if (-not (Test-GcpProjectId -GcpProjectId $projectIdText)) {
                 Show-SettingsWarning -Form $dialogForm -Message 'Enter a Google Cloud project ID like my-project-123, or leave it blank to read it from the credentials.' -Focus $currentUi.TxtGcpProjectId
                 return
             }
@@ -6399,14 +6508,23 @@ function Show-SettingsDialog {
                     $credentialReady = [bool](Get-ConfiguredCredentialStatus -IgnoreConfig).Ready
                     if (-not $credentialReady -and $null -ne $script:MetadataProbeContext) {
                         # The probe started when the dialog opened is still in flight.
-                        # Wait briefly for it instead of blocking on a fresh probe.
+                        # Pump UI messages while waiting briefly instead of blocking
+                        # the UI thread; Save is disabled to prevent re-entry.
                         $waitUntil = (Get-Date).AddMilliseconds(1200)
-                        while ($null -ne $script:MetadataProbeContext -and (Get-Date) -lt $waitUntil) {
-                            Start-Sleep -Milliseconds 50
-                            $probeCompleted = $null
-                            try { $probeCompleted = Complete-MetadataServerProbe } catch { $probeCompleted = $null }
-                            if ($null -ne $probeCompleted) { break }
+                        if ($currentUi.BtnSave) { $currentUi.BtnSave.Enabled = $false }
+                        try {
+                            while ($null -ne $script:MetadataProbeContext -and (Get-Date) -lt $waitUntil -and -not $dialogForm.IsDisposed) {
+                                [System.Windows.Forms.Application]::DoEvents()
+                                Start-Sleep -Milliseconds 50
+                                $probeCompleted = $null
+                                try { $probeCompleted = Complete-MetadataServerProbe } catch { $probeCompleted = $null }
+                                if ($null -ne $probeCompleted) { break }
+                            }
                         }
+                        finally {
+                            if ($currentUi.BtnSave -and -not $currentUi.BtnSave.IsDisposed) { $currentUi.BtnSave.Enabled = $true }
+                        }
+                        if ($dialogForm.IsDisposed) { return }
                         $credentialReady = [bool](Get-ConfiguredCredentialStatus -IgnoreConfig).Ready
                     }
                 }
@@ -6709,6 +6827,14 @@ function Update-TrayUi {
     }
 }
 
+function Get-SyncIntervalMinutes {
+    $intervalMinutes = 15
+    if ($script:Config) {
+        $intervalMinutes = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
+    }
+    return $intervalMinutes
+}
+
 function Stop-SyncRun {
     param(
         [Parameter(Mandatory = $true)][string]$Detail,
@@ -6737,11 +6863,7 @@ function Stop-SyncRun {
     $script:LastRunAt = Get-Date
     $script:LastResultKind = $Kind
     $script:LastResultDetail = $Detail
-    $intervalMinutes = 15
-    if ($script:Config) {
-        $intervalMinutes = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
-    }
-    $script:NextRunAt = $script:LastRunAt.AddMinutes($intervalMinutes)
+    $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
     if ($LogMessage) {
         if ($Kind -eq 'error') {
             Write-LocalLogWarning $LogMessage
@@ -6772,7 +6894,7 @@ function Start-SyncRun {
         $script:LastRunAt = Get-Date
         $script:LastResultKind = 'error'
         $script:LastResultDetail = 'Tally-Backup.ps1 was not found.'
-        $script:NextRunAt = $script:LastRunAt.AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+        $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
         Update-TrayUi
         Show-FailureNotification -Message $script:LastResultDetail
         return
@@ -6790,9 +6912,6 @@ function Start-SyncRun {
         '-BucketUri', (ConvertTo-QuotedArgument ([string]$script:Config.BucketUri))
     )
     $credentialFile = ([string]$script:Config.ServiceAccountJson).Trim()
-    if ($credentialFile) {
-        $arguments += @('-ServiceAccountJson', (ConvertTo-QuotedArgument $credentialFile))
-    }
     $projectId = ([string]$script:Config.GcpProjectId).Trim()
     if ($projectId) {
         $arguments += @('-GcpProjectId', (ConvertTo-QuotedArgument $projectId))
@@ -6825,6 +6944,18 @@ function Start-SyncRun {
     # hidden console instead of flashing a new console window.
     $startInfo.CreateNoWindow = $false
     $startInfo.WorkingDirectory = $script:AppDir
+    if ($credentialFile) {
+        # Pass the credential path to the child through its environment instead
+        # of the command line so it is not visible in the process list. Fall back
+        # to the argument when the environment cannot be modified.
+        try {
+            $startInfo.EnvironmentVariables['GOOGLE_APPLICATION_CREDENTIALS'] = $credentialFile
+        }
+        catch {
+            $arguments += @('-ServiceAccountJson', (ConvertTo-QuotedArgument $credentialFile))
+            $startInfo.Arguments = ($arguments -join ' ')
+        }
+    }
 
     $script:LogOffset = Get-FileLength -Path $script:LogPath
     $script:SyncLaunchUtc = [DateTime]::UtcNow
@@ -6837,7 +6968,7 @@ function Start-SyncRun {
         $script:LastRunAt = Get-Date
         $script:LastResultKind = 'error'
         $script:LastResultDetail = 'Could not start PowerShell: ' + $_.Exception.Message
-        $script:NextRunAt = $script:LastRunAt.AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+        $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
         Update-TrayUi
         Show-FailureNotification -Message $script:LastResultDetail
     }
@@ -6846,10 +6977,7 @@ function Start-SyncRun {
 function Get-PendingRetryAt {
     param([Parameter(Mandatory = $true)][datetime]$From)
 
-    $intervalMinutes = 15
-    if ($script:Config) {
-        $intervalMinutes = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
-    }
+    $intervalMinutes = Get-SyncIntervalMinutes
     # Files were still changing: retry soon instead of waiting a full interval.
     $retryMinutes = [Math]::Min(2, $intervalMinutes)
     if ($retryMinutes -lt 1) { $retryMinutes = 1 }
@@ -6875,7 +7003,7 @@ function Complete-SyncRun {
     try { $process.Dispose() } catch { }
     $script:SyncProcess = $null
     $script:LastRunAt = Get-Date
-    $script:NextRunAt = $script:LastRunAt.AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+    $script:NextRunAt = $script:LastRunAt.AddMinutes((Get-SyncIntervalMinutes))
 
     $lines = @(Get-NewLogLines -Path $script:LogPath -Offset $script:LogOffset)
     $cleanLines = @(
@@ -6933,7 +7061,7 @@ function Complete-SyncRun {
         if ($resultStatus -eq 'error') {
             $detail = ([string]$resultMessage -replace '^ERROR:\s*', '').Trim()
             if (-not $detail) {
-                $errorLine = $cleanLines | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1
+                $errorLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^ERROR:'
                 if (-not $errorLine) {
                     $errorLine = $cleanLines | Select-Object -Last 1
                 }
@@ -6956,7 +7084,7 @@ function Complete-SyncRun {
                 $script:LastResultDetail = $resultMessage
             }
             else {
-                $completedLine = $cleanLines | Where-Object { $_ -match '^Sync completed:' } | Select-Object -Last 1
+                $completedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Sync completed:'
                 if ($completedLine) {
                     $script:LastResultDetail = [string]$completedLine
                 }
@@ -6974,7 +7102,7 @@ function Complete-SyncRun {
                 $script:LastResultDetail = $resultMessage
             }
             else {
-                $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+                $skippedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Skipped:'
                 if ($skippedLine) {
                     $script:LastResultDetail = [string]$skippedLine
                 }
@@ -6999,7 +7127,7 @@ function Complete-SyncRun {
     }
 
     if ($isErrorExit) {
-        $errorLine = $cleanLines | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1
+        $errorLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^ERROR:'
         if (-not $errorLine) {
             $errorLine = $cleanLines | Select-Object -Last 1
         }
@@ -7018,7 +7146,7 @@ function Complete-SyncRun {
     }
 
     if ($exitCode -eq 2 -or $exitCode -eq 3 -or $exitCode -eq 4) {
-        $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+        $skippedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Skipped:'
         if (-not $skippedLine) {
             if ($exitCode -eq 2) {
                 $skippedLine = 'Skipped: files are still changing; waiting for the backup to finish.'
@@ -7039,7 +7167,7 @@ function Complete-SyncRun {
         return
     }
 
-    $completedLine = $cleanLines | Where-Object { $_ -match '^Sync completed:' } | Select-Object -Last 1
+    $completedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Sync completed:'
     if ($completedLine) {
         $script:LastResultKind = 'ok'
         $script:LastResultDetail = [string]$completedLine
@@ -7048,7 +7176,7 @@ function Complete-SyncRun {
         return
     }
 
-    $skippedLine = $cleanLines | Where-Object { $_ -match '^Skipped:' } | Select-Object -Last 1
+    $skippedLine = Get-LastMatchingLine -Lines $cleanLines -Pattern '^Skipped:'
     if ($skippedLine) {
         $script:LastResultKind = 'skipped'
         $script:LastResultDetail = [string]$skippedLine
@@ -7085,7 +7213,7 @@ function Open-SettingsFromTray {
     $script:Config = $result.Config
     Clear-CredentialStatusCache
     $script:LastNotifiedFailure = $null
-    $script:NextRunAt = (Get-Date).AddMinutes([Math]::Max(1, [int]$script:Config.SyncIntervalMinutes))
+    $script:NextRunAt = (Get-Date).AddMinutes((Get-SyncIntervalMinutes))
     if ($result.RunNow) {
         Start-SyncRun
     }
@@ -7281,13 +7409,13 @@ elseif ($isSyncMode) {
         if (-not $SourcePath -or -not $SourcePath.Trim()) {
             throw 'Missing required parameter: SourcePath.'
         }
-        if ($BucketUri -notmatch '^gs://[^/]+(/.*)?$') {
+        if (-not (Test-BucketUri -BucketUri $BucketUri)) {
             throw "Invalid BucketUri '$BucketUri'. Use a Cloud Storage URI like gs://langhar-tally-backup or gs://langhar-tally-backup/folder."
         }
         if ($StableMinutes -lt 0 -or $StableMinutes -gt 1440) {
             throw "StableMinutes must be between 0 and 1440 (got $StableMinutes)."
         }
-        if ($GcpProjectId -and $GcpProjectId.Trim() -and $GcpProjectId.Trim() -notmatch '^[A-Za-z0-9][A-Za-z0-9.:-]*$') {
+        if ($GcpProjectId -and $GcpProjectId.Trim() -and -not (Test-GcpProjectId -GcpProjectId $GcpProjectId)) {
             throw "Invalid GcpProjectId '$GcpProjectId'. Use a Google Cloud project ID like my-project-123."
         }
 
@@ -7666,10 +7794,6 @@ elseif ($isSyncMode) {
         # Save state after a successful upload so a later failure does not
         # trigger a re-upload on the next run. State failures are warnings only.
         try {
-            $stateDirectory = Split-Path -Parent $script:StatePath
-            if ($stateDirectory -and -not (Test-Path -LiteralPath $stateDirectory)) {
-                New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
-            }
             $stateTimestampUtc = [DateTime]::UtcNow.ToString('o')
             $newState = [ordered]@{
                 Layout            = 'mirror'
@@ -7681,17 +7805,7 @@ elseif ($isSyncMode) {
                 CompletedUtc      = $stateTimestampUtc
                 VerifiedUtc       = $stateTimestampUtc
             } | ConvertTo-Json
-            $stateTempPath = '{0}.tmp' -f $script:StatePath
-            try {
-                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-                [System.IO.File]::WriteAllText($stateTempPath, $newState, $utf8NoBom)
-                Move-Item -LiteralPath $stateTempPath -Destination $script:StatePath -Force
-            }
-            finally {
-                if (Test-Path -LiteralPath $stateTempPath) {
-                    Remove-Item -LiteralPath $stateTempPath -Force -ErrorAction SilentlyContinue
-                }
-            }
+            Write-AtomicTextFile -Path $script:StatePath -Content $newState
         }
         catch {
             Write-Log ("WARNING: Could not save sync state '{0}': {1}" -f $script:StatePath, $_.Exception.Message)
@@ -7898,7 +8012,7 @@ elseif ($isTrayMode) {
         # First-run Setup is only for an unconfigured installation. Missing
         # credentials on a configured install keep the tray running in an error
         # state instead of blocking on the Setup dialog.
-        $configReady = $script:Config.SourcePath -and ($script:Config.BucketUri -match '^gs://[^/]+(/.*)?$') -and [bool](Get-CompanySegmentFromSourcePath -Path ([string]$script:Config.SourcePath))
+        $configReady = $script:Config.SourcePath -and (Test-BucketUri -BucketUri $script:Config.BucketUri) -and [bool](Get-CompanySegmentFromSourcePath -Path ([string]$script:Config.SourcePath))
         if (-not $configReady) {
             $firstRun = $true
             $setupResult = Show-SettingsDialog -Config $script:Config -FirstRun
@@ -8025,7 +8139,7 @@ elseif ($isTrayMode) {
             }
         })
 
-        $interval = [Math]::Max(1, [int]$script:Config.SyncIntervalMinutes)
+        $interval = Get-SyncIntervalMinutes
         if ($firstRun -and -not $runAfterSetup) {
             $script:NextRunAt = (Get-Date).AddMinutes($interval)
         }

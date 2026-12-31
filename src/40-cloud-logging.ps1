@@ -278,11 +278,7 @@ function Send-CloudLogEntries {
             $errorInfo = Get-HttpResponseErrorInfo -Response $response
         }
         catch {
-            $errorInfo = [pscustomobject]@{
-                StatusCode = 0
-                Message    = $_.Exception.Message
-                RetryAfter = ''
-            }
+            $errorInfo = New-HttpErrorInfo -ErrorRecord $_
         }
         finally {
             if ($response) { try { $response.Dispose() } catch { } }
@@ -290,7 +286,7 @@ function Send-CloudLogEntries {
             if ($request) { try { $request.Dispose() } catch { } }
         }
         if ($null -eq $errorInfo) {
-            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Cloud Logging request failed.'; RetryAfter = '' }
+            $errorInfo = New-HttpErrorInfo -Message 'Cloud Logging request failed.'
         }
         if ($errorInfo.StatusCode -eq 401 -and $attempt -lt 2) {
             if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $DeadlineUtc) -le 0) {
@@ -365,6 +361,27 @@ function Invoke-CloudLoggingFlush {
     }
 }
 
+function Get-CloudLogScratchDirectory {
+    $base = ''
+    $localAppData = [string]$env:LOCALAPPDATA
+    if ($localAppData -and $localAppData.Trim()) {
+        # %LOCALAPPDATA% is per-user, unlike the shared temp directory.
+        $base = Join-Path $localAppData.Trim() 'Tally Backup\cloudlog'
+    }
+    if (-not $base) {
+        $base = Join-Path ([System.IO.Path]::GetTempPath()) 'Tally Backup cloudlog'
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) {
+            New-Item -ItemType Directory -Path $base -Force | Out-Null
+        }
+        return $base
+    }
+    catch {
+        return [System.IO.Path]::GetTempPath()
+    }
+}
+
 function Start-CloudLoggingFlushProcess {
     param([Parameter(Mandatory = $true)][object[]]$Entries)
 
@@ -397,15 +414,14 @@ function Start-CloudLoggingFlushProcess {
             Entries          = @($Entries)
         }
         $jobJson = $job | ConvertTo-Json -Depth 8
-        $tempRoot = [System.IO.Path]::GetTempPath()
+        $tempRoot = Get-CloudLogScratchDirectory
         $jobPath = Join-Path $tempRoot ('tally-backup-cloudlog-{0}.json' -f [guid]::NewGuid().ToString('N'))
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($jobPath, $jobJson, $utf8NoBom)
+        Write-AtomicTextFile -Path $jobPath -Content $jobJson
 
         # Run the flush from a tiny generated script that only carries the
         # helper functions it needs instead of re-parsing the full app script.
         $workerScriptPath = Join-Path $tempRoot ('tally-backup-cloudflush-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
-        [System.IO.File]::WriteAllText($workerScriptPath, (Get-CloudLogFlushWorkerScript), $utf8NoBom)
+        Write-AtomicTextFile -Path $workerScriptPath -Content (Get-CloudLogFlushWorkerScript)
 
         $workerArguments = @(
             '-NoProfile',
@@ -433,6 +449,12 @@ function Start-CloudLoggingFlushProcess {
         $startInfo.RedirectStandardError = $true
         $workerProcess = [System.Diagnostics.Process]::Start($startInfo)
         if ($workerProcess) {
+            # Close the parent's ends of the redirected pipes so a chatty worker
+            # can never block on a full pipe buffer. The worker writes to the
+            # log file, not to its console streams.
+            try { if ($workerProcess.StandardInput) { $workerProcess.StandardInput.Close() } } catch { }
+            try { if ($workerProcess.StandardOutput) { $workerProcess.StandardOutput.Close() } } catch { }
+            try { if ($workerProcess.StandardError) { $workerProcess.StandardError.Close() } } catch { }
             $workerPid = 0
             try { $workerPid = $workerProcess.Id } catch { }
             try { $workerProcess.Dispose() } catch { }
@@ -476,6 +498,7 @@ function Invoke-CloudLogFlushWorkerJob {
 
     $ProgressPreference = 'SilentlyContinue'
     $script:LogInitializedPath = ''
+    $script:LogLinesSinceRotateCheck = 0
     $script:LogMaxBytes = [long](5 * 1024 * 1024)
     $script:CloudLogBuffer = $null
     $script:CloudLogFlushed = $true
@@ -595,6 +618,7 @@ function Get-CloudLogFlushWorkerScript {
         'Invoke-CloudLoggingFlush',
         'Invoke-HttpClientRequest',
         'Invoke-OAuthTokenRequest',
+        'New-HttpErrorInfo',
         'Read-AuthorizedUserCredential',
         'Read-DerElement',
         'Read-GoogleCredential',
