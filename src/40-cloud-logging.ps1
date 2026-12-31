@@ -76,7 +76,9 @@ function Add-CloudLogBufferEntry {
         $Fields = $null
     )
 
-    if (-not $script:CloudLogBuffer -or $script:CloudLogFlushed) {
+    # Check for $null rather than truthiness: an empty ArrayList is falsy in
+    # PowerShell, which would reject the very first buffered entry.
+    if ($null -eq $script:CloudLogBuffer -or $script:CloudLogFlushed) {
         return
     }
     $resolvedSeverity = ''
@@ -333,14 +335,21 @@ function Invoke-CloudLoggingFlush {
         if ($script:CloudLoggingProjectId) {
             try {
                 $batchSize = 500
+                $sentCount = 0
+                $budgetExhausted = $false
                 for ($start = 0; $start -lt $entryList.Count; $start += $batchSize) {
                     if ((Get-CloudLogFlushRemainingSeconds -DeadlineUtc $effectiveDeadline) -le 0) {
                         Write-Log ('WARNING: Cloud Logging write skipped: cloud logging flush budget of {0} second(s) exhausted.' -f $script:CloudLogFlushBudgetSeconds)
+                        $budgetExhausted = $true
                         break
                     }
                     $end = [Math]::Min($start + $batchSize - 1, $entryList.Count - 1)
                     $batch = @($entryList[$start..$end])
                     Send-CloudLogEntries -ProjectId $script:CloudLoggingProjectId -Entries $batch -TimeoutSec $script:CloudLoggingBatchTimeoutSec -DeadlineUtc $effectiveDeadline
+                    $sentCount += $batch.Count
+                }
+                if (-not $budgetExhausted -and $sentCount -gt 0) {
+                    Write-Log ('Cloud Logging wrote {0} of {1} entries to project {2}.' -f $sentCount, $entryList.Count, $script:CloudLoggingProjectId)
                 }
             }
             catch {
@@ -357,6 +366,7 @@ function Start-CloudLoggingFlushProcess {
     param([Parameter(Mandatory = $true)][object[]]$Entries)
 
     if (-not $script:CloudLoggingProjectId) {
+        Write-LocalLogWarning 'Cloud Logging skipped: no Google Cloud project ID was found. Set the project ID in Settings or pass -GcpProjectId.'
         return
     }
     if ($null -eq $script:Credential) {
@@ -440,7 +450,7 @@ function Complete-CloudLogging {
     }
     $script:CloudLogFlushed = $true
     $entries = @()
-    if ($script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
+    if ($null -ne $script:CloudLogBuffer -and $script:CloudLogBuffer.Count -gt 0) {
         $entries = @($script:CloudLogBuffer.ToArray())
     }
     if ($entries.Count -eq 0) {

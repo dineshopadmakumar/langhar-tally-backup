@@ -27,7 +27,9 @@ BeforeAll {
         'Resolve-ComparablePath',
         'Test-PathIsWithin',
         'Get-CloudLogEventName',
-        'ConvertTo-CloudLogLabelValue'
+        'ConvertTo-CloudLogLabelValue',
+        'Add-CloudLogBufferEntry',
+        'Write-Log'
     )
     $definitions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
     foreach ($definition in $definitions) {
@@ -286,5 +288,34 @@ Describe 'Get-CloudLogEventName' {
         Get-CloudLogEventName -Message "Syncing backup folder(s) 'FY' to gs://b/FY." | Should -Be 'sync_started'
         Get-CloudLogEventName -Message 'DRY-RUN: would upload 0 file(s)' | Should -Be 'sync_dry_run'
         Get-CloudLogEventName -Message 'Uploading 2 new file(s)' | Should -Be 'sync_log'
+    }
+}
+
+Describe 'Cloud log buffering' {
+    It 'buffers the first entry into a new empty buffer' {
+        $script:CloudLogBuffer = New-Object System.Collections.ArrayList
+        $script:CloudLogFlushed = $false
+        Add-CloudLogBufferEntry -Message 'Sync completed: gs://b/x' -Event 'sync_completed' -Fields ([ordered]@{ status = 'success'; exit_code = 0 })
+        $script:CloudLogBuffer.Count | Should -Be 1
+        $script:CloudLogBuffer[0].Event | Should -Be 'sync_completed'
+        $script:CloudLogBuffer[0].Severity | Should -Be 'INFO'
+        $script:CloudLogBuffer[0].Fields['status'] | Should -Be 'success'
+    }
+
+    It 'buffers log lines written through Write-Log' {
+        function Add-LocalLogLine { param([Parameter(Mandatory = $true)][string]$Line) }
+        $script:CloudLogBuffer = New-Object System.Collections.ArrayList
+        $script:CloudLogFlushed = $false
+        Write-Log -Message 'ERROR: upload failed' -Event 'sync_failed' -Severity 'ERROR' -Fields ([ordered]@{ error_type = 'upload' })
+        $script:CloudLogBuffer.Count | Should -Be 1
+        $script:CloudLogBuffer[0].Event | Should -Be 'sync_failed'
+        $script:CloudLogBuffer[0].Severity | Should -Be 'ERROR'
+    }
+
+    It 'ignores entries after the buffer has been flushed' {
+        $script:CloudLogBuffer = New-Object System.Collections.ArrayList
+        $script:CloudLogFlushed = $true
+        Add-CloudLogBufferEntry -Message 'late' -Event 'sync_log' -Fields $null
+        $script:CloudLogBuffer.Count | Should -Be 0
     }
 }

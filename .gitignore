@@ -10,6 +10,9 @@ sync-tally-backups.log*
 service-account*.json
 *-service-account.json
 
+# Built Windows installer output (tools/build-installer.py)
+dist/
+
 # Temporary files and editor/OS noise
 *.tmp
 .DS_Store
