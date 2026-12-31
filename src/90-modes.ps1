@@ -271,11 +271,12 @@ elseif ($isSyncMode) {
 
         $fingerprint = Get-BackupFingerprint -Files $files -RootPath $SourcePath
         $cacheRelativePaths = @($backupEntries | ForEach-Object { [string]$_.RelativePath })
+        $versionTimestamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
 
         if ($DryRun) {
             $dryRunHashCache = Read-LocalMd5Cache -Path $script:HashCachePath
             try {
-                $dryRunPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $dryRunHashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays
+                $dryRunPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $dryRunHashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays -VersionTimestamp $versionTimestamp
             }
             finally {
                 Save-LocalMd5Cache -Path $script:HashCachePath -Cache $dryRunHashCache.Entries -CurrentRelativePaths $cacheRelativePaths
@@ -467,7 +468,7 @@ elseif ($isSyncMode) {
 
         $hashCache = Read-LocalMd5Cache -Path $script:HashCachePath
         try {
-            $mirrorPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $hashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays
+            $mirrorPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $hashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays -VersionTimestamp $versionTimestamp
         }
         finally {
             Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths

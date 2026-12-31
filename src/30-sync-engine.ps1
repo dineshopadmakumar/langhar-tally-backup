@@ -1109,13 +1109,23 @@ function Get-LocalMd5CacheHashCandidates {
         # corruption or upgrade the cache is empty and these are the files that
         # would otherwise be hashed synchronously one at a time.
         $baseObjectName = ''
-        if ($entry.PSObject.Properties['FolderPath'] -and $entry.FolderPath -and $entry.PSObject.Properties['FileName'] -and $entry.FileName) {
-            $baseObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+        $folderPath = ''
+        $fileName = ''
+        if ($entry.PSObject.Properties['FolderPath'] -and $entry.FolderPath) {
+            $folderPath = [string]$entry.FolderPath
+        }
+        if ($entry.PSObject.Properties['FileName'] -and $entry.FileName) {
+            $fileName = [string]$entry.FileName
+        }
+        if ($folderPath -and $fileName) {
+            $baseObjectName = '{0}/{1}' -f $folderPath, $fileName
         }
         [void]$candidates.Add([pscustomobject]@{
             RelativePath   = $relativePath
             Path           = $entry.File.FullName
             BaseObjectName = $baseObjectName
+            FolderPath     = $folderPath
+            FileName       = $fileName
         })
     }
     return @($candidates.ToArray())
@@ -1313,15 +1323,67 @@ function Complete-LocalMd5HashJob {
 function Get-VersionedFileName {
     param(
         [Parameter(Mandatory = $true)][string]$FileName,
-        [Parameter(Mandatory = $true)][string]$HashSuffix
+        [Parameter(Mandatory = $true)][string]$VersionSuffix
     )
 
     $extension = [System.IO.Path]::GetExtension($FileName)
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
     if (-not $baseName) {
-        return ('{0}-{1}' -f $FileName, $HashSuffix)
+        return ('{0}-{1}' -f $FileName, $VersionSuffix)
     }
-    return ('{0}-{1}{2}' -f $baseName, $HashSuffix, $extension)
+    return ('{0}-{1}{2}' -f $baseName, $VersionSuffix, $extension)
+}
+
+function Get-VersionNameParts {
+    param(
+        [Parameter(Mandatory = $true)][string]$FileName
+    )
+
+    $extension = [System.IO.Path]::GetExtension($FileName)
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
+    if (-not $baseName) {
+        return [pscustomobject]@{ Prefix = ('{0}-' -f $FileName); Extension = '' }
+    }
+    return [pscustomobject]@{ Prefix = ('{0}-' -f $baseName); Extension = $extension }
+}
+
+function Get-VersionedObjectNames {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$FolderPath,
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [AllowNull()][System.Collections.Generic.List[string]]$FolderLeaves
+    )
+
+    $names = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $FolderLeaves) {
+        return @()
+    }
+    $parts = Get-VersionNameParts -FileName $FileName
+    foreach ($leaf in $FolderLeaves) {
+        if (-not $leaf.StartsWith($parts.Prefix, [System.StringComparison]::Ordinal)) {
+            continue
+        }
+        if ($parts.Extension -and -not $leaf.EndsWith($parts.Extension, [System.StringComparison]::Ordinal)) {
+            continue
+        }
+        if ($leaf.Length -le ($parts.Prefix.Length + $parts.Extension.Length)) {
+            continue
+        }
+        $suffixLength = $leaf.Length - $parts.Prefix.Length - $parts.Extension.Length
+        $versionSuffixPart = $leaf.Substring($parts.Prefix.Length, $suffixLength)
+        # Timestamped names (yyyyMMdd-HHmmss with an optional -N collision
+        # counter) and legacy content-hash names (12 or 32 hex digits).
+        if ($versionSuffixPart -notmatch '^(\d{8}-\d{6}(-\d+)?|[0-9a-f]{12}|[0-9a-f]{32})$') {
+            continue
+        }
+        if ($FolderPath) {
+            [void]$names.Add(('{0}/{1}' -f $FolderPath, $leaf))
+        }
+        else {
+            [void]$names.Add($leaf)
+        }
+    }
+    return @($names.ToArray())
 }
 
 function Add-GcsExistingObjects {
@@ -1397,12 +1459,17 @@ function New-GcsMirrorUploadPlan {
         [Parameter(Mandatory = $true)]$Entries,
         [Parameter(Mandatory = $true)][string[]]$UploadFolders,
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null,
-        [int]$HashCacheRevalidateDays = 30
+        [int]$HashCacheRevalidateDays = 30,
+        [string]$VersionTimestamp = ''
     )
 
+    if (-not $VersionTimestamp) {
+        $VersionTimestamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
     # Existing objects are never overwritten. Each local file either matches an
-    # existing object (skip), has no object at its base path (upload as-is), or
-    # differs from the base object's content (upload a content-hashed version).
+    # existing object under its base name or a timestamped/legacy version name
+    # (skip), or is uploaded under a new timestamped version name.
     $existing = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([System.StringComparer]::Ordinal)
     $cacheEntries = $HashCache
     if ($null -eq $cacheEntries) {
@@ -1425,15 +1492,43 @@ function New-GcsMirrorUploadPlan {
     }
     try {
         Add-GcsExistingObjects -Bucket $Bucket -JsonBase $JsonBase -Prefixes $UploadFolders -Map $existing
+        $existingLeafsByFolder = New-Object 'System.Collections.Generic.Dictionary[string,System.Collections.Generic.List[string]]' -ArgumentList ([System.StringComparer]::Ordinal)
+        foreach ($existingName in $existing.Keys) {
+            $slashIndex = $existingName.LastIndexOf('/')
+            if ($slashIndex -ge 0) {
+                $existingFolder = $existingName.Substring(0, $slashIndex)
+                $existingLeaf = $existingName.Substring($slashIndex + 1)
+            }
+            else {
+                $existingFolder = ''
+                $existingLeaf = $existingName
+            }
+            if (-not $existingLeafsByFolder.ContainsKey($existingFolder)) {
+                $existingLeafsByFolder[$existingFolder] = New-Object System.Collections.Generic.List[string]
+            }
+            [void]$existingLeafsByFolder[$existingFolder].Add($existingLeaf)
+        }
         if ($null -ne $hashJob) {
-            # Hashes are only compared against files whose base object already
-            # exists. When the listing shows none of the candidates have one
-            # (for example the very first sync), skip the pre-hash work.
+            # Hashes are only compared against files that already have an object
+            # in the bucket (base name, timestamped version or legacy hash name).
+            # When the listing shows none of the candidates have one (for example
+            # the very first sync), skip the pre-hash work.
             $hashNeeded = $false
             foreach ($candidate in $hashCandidates) {
                 if ($candidate.BaseObjectName -and $existing.ContainsKey($candidate.BaseObjectName)) {
                     $hashNeeded = $true
                     break
+                }
+                if ($candidate.FolderPath -and $candidate.FileName) {
+                    $candidateFolderPath = [string]$candidate.FolderPath
+                    $candidateLeaves = $null
+                    if ($existingLeafsByFolder.ContainsKey($candidateFolderPath)) {
+                        $candidateLeaves = $existingLeafsByFolder[$candidateFolderPath]
+                    }
+                    if (@(Get-VersionedObjectNames -FolderPath $candidateFolderPath -FileName ([string]$candidate.FileName) -FolderLeaves $candidateLeaves).Count -gt 0) {
+                        $hashNeeded = $true
+                        break
+                    }
                 }
             }
             if (-not $hashNeeded) {
@@ -1460,48 +1555,100 @@ function New-GcsMirrorUploadPlan {
     $uploadEntries = New-Object System.Collections.Generic.List[object]
     $skippedCount = 0
     $newVersionCount = 0
-    foreach ($entry in $Entries) {
+    :entryLoop foreach ($entry in $Entries) {
         $relativePath = ''
         if ($entry.PSObject.Properties['RelativePath'] -and $entry.RelativePath) {
             $relativePath = [string]$entry.RelativePath
         }
+        $entryFolderPath = [string]$entry.FolderPath
         $baseObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
-        if (-not $existing.ContainsKey($baseObjectName)) {
-            [void]$uploadEntries.Add([pscustomobject]@{
-                File           = $entry.File
-                FolderPath     = $entry.FolderPath
-                FileName       = $entry.FileName
-                SourceFileName = $entry.FileName
-                IsNewVersion   = $false
-                RelativePath   = $relativePath
-            })
-            continue
-        }
-        $baseObject = $existing[$baseObjectName]
-        if ($relativePath) {
-            $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
-                -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
-        }
-        else {
-            $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
-        }
-        $remoteHash = ''
-        if ($baseObject.PSObject.Properties['Md5Hash'] -and $baseObject.Md5Hash) {
-            $remoteHash = [string]$baseObject.Md5Hash
-        }
-        $remoteSize = [long]-1
-        if ($baseObject.PSObject.Properties['Size'] -and $null -ne $baseObject.Size) {
-            $remoteSize = [long]$baseObject.Size
-        }
-        if ($remoteHash -and ($remoteHash -ceq $localHash.Base64) -and (($remoteSize -lt 0) -or ($remoteSize -eq [long]$entry.File.Length))) {
-            $skippedCount++
-            continue
+        $hasBaseObject = $existing.ContainsKey($baseObjectName)
+        $localHash = $null
+        if ($hasBaseObject) {
+            $baseObject = $existing[$baseObjectName]
+            if ($relativePath) {
+                $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
+                    -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
+            }
+            else {
+                $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
+            }
+            $remoteHash = ''
+            if ($baseObject.PSObject.Properties['Md5Hash'] -and $baseObject.Md5Hash) {
+                $remoteHash = [string]$baseObject.Md5Hash
+            }
+            $remoteSize = [long]-1
+            if ($baseObject.PSObject.Properties['Size'] -and $null -ne $baseObject.Size) {
+                $remoteSize = [long]$baseObject.Size
+            }
+            if ($remoteHash -and ($remoteHash -ceq $localHash.Base64) -and (($remoteSize -lt 0) -or ($remoteSize -eq [long]$entry.File.Length))) {
+                $skippedCount++
+                continue
+            }
         }
 
-        $candidateName = Get-VersionedFileName -FileName $entry.FileName -HashSuffix $localHash.Hex.Substring(0, 12)
-        $candidateObjectName = '{0}/{1}' -f $entry.FolderPath, $candidateName
-        $candidateExists = $existing.ContainsKey($candidateObjectName)
-        if ($candidateExists) {
+        # A previous run may already have uploaded this exact content under a
+        # timestamped or legacy content-hashed version name. Reuse it instead of
+        # uploading the same bytes again.
+        $folderLeaves = $null
+        if ($existingLeafsByFolder.ContainsKey($entryFolderPath)) {
+            $folderLeaves = $existingLeafsByFolder[$entryFolderPath]
+        }
+        $versionObjectNames = @(Get-VersionedObjectNames -FolderPath $entryFolderPath -FileName $entry.FileName -FolderLeaves $folderLeaves)
+        if ($versionObjectNames.Count -gt 0) {
+            if ($null -eq $localHash) {
+                if ($relativePath) {
+                    $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
+                        -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
+                }
+                else {
+                    $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
+                }
+            }
+            $alreadyUploaded = $false
+            foreach ($existingVersionObjectName in $versionObjectNames) {
+                if (-not $existing.ContainsKey($existingVersionObjectName)) {
+                    continue
+                }
+                $existingVersion = $existing[$existingVersionObjectName]
+                $existingVersionHash = ''
+                if ($existingVersion.PSObject.Properties['Md5Hash'] -and $existingVersion.Md5Hash) {
+                    $existingVersionHash = [string]$existingVersion.Md5Hash
+                }
+                $existingVersionSize = [long]-1
+                if ($existingVersion.PSObject.Properties['Size'] -and $null -ne $existingVersion.Size) {
+                    $existingVersionSize = [long]$existingVersion.Size
+                }
+                if ($existingVersionHash -and ($existingVersionHash -ceq $localHash.Base64) -and (($existingVersionSize -lt 0) -or ($existingVersionSize -eq [long]$entry.File.Length))) {
+                    $alreadyUploaded = $true
+                    break
+                }
+            }
+            if ($alreadyUploaded) {
+                $skippedCount++
+                continue entryLoop
+            }
+        }
+
+        # Upload every file under a timestamped name so each version sorts
+        # chronologically and existing objects stay untouched.
+        $versionAttempt = 1
+        $versionSuffix = $VersionTimestamp
+        while ($true) {
+            $candidateName = Get-VersionedFileName -FileName $entry.FileName -VersionSuffix $versionSuffix
+            $candidateObjectName = '{0}/{1}' -f $entry.FolderPath, $candidateName
+            if (-not $existing.ContainsKey($candidateObjectName)) {
+                break
+            }
+            if ($null -eq $localHash) {
+                if ($relativePath) {
+                    $localHash = Get-LocalFileMd5InfoCached -Path $entry.File.FullName -RelativePath $relativePath `
+                        -Cache $cacheEntries -RevalidateDays $HashCacheRevalidateDays -PrecomputedHashes $precomputedHashes
+                }
+                else {
+                    $localHash = Get-LocalFileMd5Info -Path $entry.File.FullName
+                }
+            }
             $existingCandidate = $existing[$candidateObjectName]
             $candidateHash = ''
             if ($existingCandidate.PSObject.Properties['Md5Hash'] -and $existingCandidate.Md5Hash) {
@@ -1509,38 +1656,32 @@ function New-GcsMirrorUploadPlan {
             }
             if ($candidateHash -and ($candidateHash -ceq $localHash.Base64)) {
                 $skippedCount++
-                continue
+                continue entryLoop
             }
-            # Extremely unlikely 12-hex prefix collision: fall back to the full hash.
-            $candidateName = Get-VersionedFileName -FileName $entry.FileName -HashSuffix $localHash.Hex
-            $candidateObjectName = '{0}/{1}' -f $entry.FolderPath, $candidateName
-            if ($existing.ContainsKey($candidateObjectName)) {
-                $existingCandidate = $existing[$candidateObjectName]
-                $candidateHash = ''
-                if ($existingCandidate.PSObject.Properties['Md5Hash'] -and $existingCandidate.Md5Hash) {
-                    $candidateHash = [string]$existingCandidate.Md5Hash
-                }
-                if ($candidateHash -and ($candidateHash -ceq $localHash.Base64)) {
-                    $skippedCount++
-                    continue
-                }
-                throw ("Cannot store a new version of '{0}': object '{1}' already exists with different content." -f $baseObjectName, $candidateObjectName)
-            }
+            $versionAttempt++
+            $versionSuffix = '{0}-{1}' -f $VersionTimestamp, $versionAttempt
         }
 
+        $isNewVersion = ($hasBaseObject -or ($versionObjectNames.Count -gt 0))
         [void]$uploadEntries.Add([pscustomobject]@{
             File           = $entry.File
             FolderPath     = $entry.FolderPath
             FileName       = $candidateName
             SourceFileName = $entry.FileName
-            IsNewVersion   = $true
+            IsNewVersion   = $isNewVersion
             RelativePath   = $relativePath
         })
+        $existingMd5 = ''
+        if ($null -ne $localHash) {
+            $existingMd5 = $localHash.Base64
+        }
         $existing[$candidateObjectName] = [pscustomobject]@{
-            Md5Hash = $localHash.Base64
+            Md5Hash = $existingMd5
             Size    = [long]$entry.File.Length
         }
-        $newVersionCount++
+        if ($isNewVersion) {
+            $newVersionCount++
+        }
     }
 
     return [pscustomobject]@{
