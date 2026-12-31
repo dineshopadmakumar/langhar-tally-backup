@@ -7,8 +7,8 @@ accounting backup folders to Google Cloud Storage.
   and opens the Settings dialog (source folder, bucket, credentials, sync
   interval, pause, start with Windows).
 - **Sync engine** — mirrors the source folder structure into the bucket and
-  uploads changed files under a new content-hashed name; existing objects are
-  never overwritten. See the comment-based help at the top of
+  uploads files under a timestamped version name; existing objects are never
+  overwritten. See the comment-based help at the top of
   `Tally-Backup.ps1` for the full behaviour, Cloud Logging events and exit codes.
 
 ## Install (Windows)

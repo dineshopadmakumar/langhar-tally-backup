@@ -18,6 +18,8 @@ BeforeAll {
         'ConvertTo-ClampedInt',
         'Test-IsVolatileFilePath',
         'Get-VersionedFileName',
+        'Get-VersionNameParts',
+        'Get-VersionedObjectNames',
         'Get-Md5HexFromBase64',
         'Get-BackupFingerprint',
         'Resolve-HashCachePath',
@@ -62,13 +64,51 @@ Describe 'ConvertTo-CompanyPathSegment' {
 }
 
 Describe 'Get-VersionedFileName' {
-    It 'inserts the hash before the extension' {
-        Get-VersionedFileName -FileName 'TDBK1800_100000.001' -HashSuffix 'abcdef123456' |
-            Should -Be 'TDBK1800_100000-abcdef123456.001'
+    It 'inserts the version suffix before the extension' {
+        Get-VersionedFileName -FileName 'TDBK1800_100000.001' -VersionSuffix '20261231-223500' |
+            Should -Be 'TDBK1800_100000-20261231-223500.001'
     }
 
-    It 'appends the hash when there is no extension' {
-        Get-VersionedFileName -FileName 'ledger' -HashSuffix 'abc123' | Should -Be 'ledger-abc123'
+    It 'appends the version suffix when there is no extension' {
+        Get-VersionedFileName -FileName 'ledger' -VersionSuffix '20261231-223500' | Should -Be 'ledger-20261231-223500'
+    }
+}
+
+Describe 'Get-VersionNameParts' {
+    It 'returns the version prefix and extension for a file name' {
+        $parts = Get-VersionNameParts -FileName 'TDBK1800_100000.001'
+        $parts.Prefix | Should -Be 'TDBK1800_100000-'
+        $parts.Extension | Should -Be '.001'
+    }
+
+    It 'handles a file name without an extension' {
+        $parts = Get-VersionNameParts -FileName 'ledger'
+        $parts.Prefix | Should -Be 'ledger-'
+        $parts.Extension | Should -Be ''
+    }
+}
+
+Describe 'Get-VersionedObjectNames' {
+    It 'returns only timestamped and legacy hashed version names for the file' {
+        $leaves = New-Object System.Collections.Generic.List[string]
+        foreach ($leaf in @(
+            'TDBK1800_100000.001',
+            'TDBK1800_100000-20261231-223500.001',
+            'TDBK1800_100000-20261231-223500-2.001',
+            'TDBK1800_100000-abcdef123456.001',
+            'TDBK1800_100000-other.001'
+        )) {
+            [void]$leaves.Add($leaf)
+        }
+        $names = @(Get-VersionedObjectNames -FolderPath 'FY 26-27' -FileName 'TDBK1800_100000.001' -FolderLeaves $leaves)
+        $names.Count | Should -Be 3
+        $names[0] | Should -Be 'FY 26-27/TDBK1800_100000-20261231-223500.001'
+        $names[1] | Should -Be 'FY 26-27/TDBK1800_100000-20261231-223500-2.001'
+        $names[2] | Should -Be 'FY 26-27/TDBK1800_100000-abcdef123456.001'
+    }
+
+    It 'returns no names when the folder has no objects' {
+        @(Get-VersionedObjectNames -FolderPath 'FY 26-27' -FileName 'TDBK1800_100000.001' -FolderLeaves $null).Count | Should -Be 0
     }
 }
 

@@ -24,12 +24,12 @@ Modes:
 
   Sync (-Sync)
     Uploads a completed backup folder to GCS by mirroring the source folder structure
-    and files directly in the bucket (for example FY 26-27/TDBK1800_100000.001).
-    Existing objects are never overwritten: unchanged files (same MD5) are skipped,
-    and changed files are uploaded as a new content-hashed version next to the
-    original (for example FY 26-27/TDBK1800_100000-3f3bdce45566.001). No timestamped
-    snapshot folders or completion markers are created. Sync mode is also selected
-    automatically when sync parameters are supplied without -Tray. When -ResultPath is
+    into the bucket and renaming each uploaded file to a timestamped version name
+    (for example FY 26-27/TDBK1800_100000-20261231-223500.001). Existing objects
+    are never overwritten: files whose content (MD5) already exists in the bucket
+    are skipped. No timestamped snapshot folders or completion markers are created.
+    Sync mode is also selected automatically when sync parameters are supplied
+    without -Tray. When -ResultPath is
     supplied, a JSON result (Status, Message, SnapshotUri, FileCount, CompanyName,
     TimestampUtc) is written atomically. Exit codes: 0 = success or dry run, 1 = error,
     2 = pending (files still changing), 3 = unchanged (already uploaded), 4 = another
@@ -78,16 +78,17 @@ fresh-install setup; clear the option in Settings to disable Windows startup.
 The sync never deletes local backup files.
 
 Bucket layout inside the bucket (default gs://langhar-tally-backup):
-  <backup-folder>/<file>          (mirrors the source folder structure, e.g.
-                                   FY 26-27/TDBK1800_100000.001)
-  <backup-folder>/<name>-<hash>.<ext>  (new version when local content changes)
+  <backup-folder>/<name>-<yyyyMMdd-HHmmss>.<ext>  (every uploaded file gets the
+                                   upload timestamp in its name, e.g.
+                                   FY 26-27/TDBK1800_100000-20261231-223500.001)
   <backup-folder> is the folder structure below the source path (for example
   FY 26-27), or the source folder's own name when files sit directly in it.
 
 Existing objects are never overwritten (uploads use ifGenerationMatch=0). Each sync
 lists the target folder once, compares local MD5 with the remote md5Hash, skips files
-whose content already exists, and uploads changed content under a versioned name
-(e.g. TDBK1800_100000-3f3bdce45566.001) so existing objects are never replaced.
+whose content already exists under a base name or a timestamped (or legacy hashed)
+version name, and uploads new content under a timestamped name
+(e.g. TDBK1800_100000-20261231-223500.001) so existing objects are never replaced.
 No timestamped snapshot folders or completion markers are created. If an upload fails
 partway through, objects already written stay in place and are reused on the next run.
 Once every 24 hours an unchanged snapshot is re-verified against a bucket listing, so
