@@ -90,7 +90,6 @@ whose content already exists, and uploads changed content under a versioned name
 (e.g. TDBK1800_100000-3f3bdce45566.001) so existing objects are never replaced.
 No timestamped snapshot folders or completion markers are created. If an upload fails
 partway through, objects already written stay in place and are reused on the next run.
-Old timestamped snapshot folders under daily/ from earlier versions are not touched.
 Once every 24 hours an unchanged snapshot is re-verified against a bucket listing, so
 objects removed outside the app are uploaded again.
 
