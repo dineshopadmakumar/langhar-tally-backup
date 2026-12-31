@@ -1148,20 +1148,32 @@ def verify_outputs() -> List[str]:
                     raise ValueError("%s: frame %d corner is not transparent" % (name, size))
         messages.append("%s: 9 frames [16, 20, 24, 32, 40, 48, 64, 128, 256], %d bytes" % (name, len(data)))
 
-    # 3. Preview PNG.
+    # 3. Preview PNG: exact pixel match against a fresh render.
     if not PREVIEW_PATH.is_file():
         raise ValueError("missing assets/brand-preview.png")
+    expected_preview = build_preview()
     with Image.open(PREVIEW_PATH) as preview:
         if preview.format != "PNG" or preview.size != (PREVIEW_W, PREVIEW_H):
             raise ValueError("brand-preview.png has wrong format/size: %r %r" % (preview.format, preview.size))
         if preview.mode != "RGB":
             raise ValueError("brand-preview.png should be RGB, got %s" % preview.mode)
-    messages.append("brand-preview.png: %dx%d RGB" % (PREVIEW_W, PREVIEW_H))
+        if preview.tobytes() != expected_preview.tobytes():
+            raise ValueError("brand-preview.png pixels do not match a fresh render")
+    messages.append(
+        "brand-preview.png: %dx%d RGB, pixel-exact match with fresh render" % (PREVIEW_W, PREVIEW_H)
+    )
 
-    # 4. README.
-    if not README_PATH.is_file() or README_PATH.stat().st_size < 200:
-        raise ValueError("assets/README.md is missing or unexpectedly short")
-    messages.append("README.md: %d bytes" % README_PATH.stat().st_size)
+    # 4. README: exact UTF-8 text match against the generated content.
+    if not README_PATH.is_file():
+        raise ValueError("missing assets/README.md")
+    expected_readme = build_readme()
+    actual_readme = README_PATH.read_text(encoding="utf-8")
+    if actual_readme != expected_readme:
+        raise ValueError(
+            "assets/README.md does not match generated content (%d vs %d characters)"
+            % (len(actual_readme), len(expected_readme))
+        )
+    messages.append("README.md: %d bytes, exact text match with generator" % README_PATH.stat().st_size)
     return messages
 
 

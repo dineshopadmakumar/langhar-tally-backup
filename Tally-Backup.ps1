@@ -20,7 +20,6 @@ Modes:
     Shows the notification-area icon and settings dialog, runs scheduled syncs, shows
     failure notifications, tails the log, and manages startup registration. Internal switch used
     by the launcher.
-    by the launcher.
 
   Sync (-Sync)
     Uploads a completed backup folder to GCS as a daily snapshot and writes a
@@ -117,6 +116,31 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Ensure outbound HTTPS requests use TLS 1.2+ (and TLS 1.3 when the runtime
+# supports it) without dropping other protocol flags already configured.
+try {
+    $tlsProtocols = [Net.ServicePointManager]::SecurityProtocol
+    $tls12Flags = $tlsProtocols -bor [Net.SecurityProtocolType]::Tls12
+    $tlsFlags = $tls12Flags
+    try {
+        $tls13Value = [Net.SecurityProtocolType]'Tls13'
+        if ($null -ne $tls13Value) {
+            $tlsFlags = $tlsFlags -bor $tls13Value
+        }
+    }
+    catch { }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = $tlsFlags
+    }
+    catch {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = $tls12Flags
+        }
+        catch { }
+    }
+}
+catch { }
+
 $script:AppDir = $PSScriptRoot
 if (-not $script:AppDir) {
     $script:AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -144,6 +168,7 @@ $script:LogPath = $LogPath
 $script:StatePath = $StatePath
 $script:LogMaxBytes = [long](5 * 1024 * 1024)
 $script:LogInitializedPath = ''
+$script:CloudLoggingActive = $true
 
 $isSyncMode = [bool]$Sync
 $isTrayMode = [bool]$Tray
@@ -241,6 +266,24 @@ function Show-LauncherError {
     }
 }
 
+function Write-LauncherLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$Message
+    )
+
+    try {
+        $directory = Split-Path -Parent $LogPath
+        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        }
+        $timestamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ssK', [System.Globalization.CultureInfo]::InvariantCulture)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($LogPath, ('{0} {1}{2}' -f $timestamp, $Message, [System.Environment]::NewLine), $utf8NoBom)
+    }
+    catch { }
+}
+
 function Get-DefaultConfig {
     return [pscustomobject]@{
         SourcePath          = ''
@@ -283,7 +326,7 @@ function Read-ConfigFromPath {
     }
 
     try {
-        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
         if (-not $raw -or -not $raw.Trim()) {
             return $config
         }
@@ -322,7 +365,14 @@ function Read-ConfigFromPath {
         }
     }
     catch {
-        # Ignore a corrupt config file and fall back to defaults.
+        # Preserve a corrupt config file so the user can recover settings, then
+        # fall back to defaults instead of failing.
+        try {
+            $corruptPath = '{0}.corrupt' -f $Path
+            Move-Item -LiteralPath $Path -Destination $corruptPath -Force -ErrorAction Stop
+            Write-LocalLogWarning ("Config file '{0}' could not be parsed ({1}); preserved as '{2}' and using defaults." -f $Path, $_.Exception.Message, $corruptPath)
+        }
+        catch { }
     }
     return $config
 }
@@ -348,7 +398,8 @@ function Save-Config {
     $json = $Config | ConvertTo-Json -Depth 4
     $tempPath = '{0}.{1}.tmp' -f $targetPath, [guid]::NewGuid().ToString('N')
     try {
-        Set-Content -LiteralPath $tempPath -Value $json -Encoding UTF8
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tempPath, $json, $utf8NoBom)
         Move-Item -LiteralPath $tempPath -Destination $targetPath -Force
     }
     finally {
@@ -499,6 +550,50 @@ function Update-DestinationLabel {
     }
 }
 
+function Resolve-ComparablePath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+    }
+    catch {
+        return $Path
+    }
+
+    # Resolve the deepest existing ancestor via Resolve-Path/GetFullPath so
+    # paths that exist (or their normalized/canonical form as PowerShell
+    # reports it) are compared consistently, while still supporting paths
+    # (like the log or state file) that do not exist yet. This does not
+    # guarantee dereferencing every symlink/junction on Windows PowerShell 5.1.
+    $existing = $fullPath
+    $suffix = ''
+    while ($existing -and -not (Test-Path -LiteralPath $existing)) {
+        $leaf = Split-Path -Leaf $existing
+        $parent = Split-Path -Parent $existing
+        if (-not $leaf -or -not $parent -or $parent -eq $existing) {
+            break
+        }
+        if ($suffix) {
+            $suffix = Join-Path $leaf $suffix
+        }
+        else {
+            $suffix = $leaf
+        }
+        $existing = $parent
+    }
+    if ($existing -and (Test-Path -LiteralPath $existing)) {
+        try {
+            $resolved = (Resolve-Path -LiteralPath $existing).Path
+            if ($suffix) {
+                return [System.IO.Path]::GetFullPath((Join-Path $resolved $suffix))
+            }
+            return [System.IO.Path]::GetFullPath($resolved)
+        }
+        catch { }
+    }
+    return $fullPath
+}
+
 function Test-PathIsWithin {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -512,8 +607,8 @@ function Test-PathIsWithin {
         [System.StringComparison]::Ordinal
     }
 
-    $parent = [System.IO.Path]::GetFullPath($ParentPath).TrimEnd([char[]]@('\', '/'))
-    $candidate = [System.IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('\', '/'))
+    $parent = (Resolve-ComparablePath -Path $ParentPath).TrimEnd([char[]]@('\', '/'))
+    $candidate = (Resolve-ComparablePath -Path $Path).TrimEnd([char[]]@('\', '/'))
 
     if ($candidate.Equals($parent, $comparison)) {
         return $true
@@ -758,24 +853,54 @@ function Send-LogArchive {
         $encodedBucket = [Uri]::EscapeDataString($script:LogArchiveBucket)
         $encodedName = [Uri]::EscapeDataString($objectName)
         $uri = '{0}/b/{1}/o?uploadType=media&name={2}' -f $script:GcsUploadBase, $encodedBucket, $encodedName
+        $client = Get-GcsHttpClient
         $attempt = 0
         $forceRefresh = $false
         while ($true) {
             $attempt++
             $token = Get-AuthToken -ForceRefresh:$forceRefresh
             $forceRefresh = $false
+            $request = $null
+            $content = $null
+            $fileStream = $null
+            $response = $null
+            $errorInfo = $null
             try {
-                [void](Invoke-WebRequest -Method 'Post' -Uri $uri -Headers @{ Authorization = "Bearer $token" } -ContentType 'text/plain; charset=utf-8' -InFile $tempPath -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop)
-                return
+                $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$uri)
+                [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
+                $fileStream = [System.IO.File]::Open($tempPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                $content = [System.Net.Http.StreamContent]::new($fileStream)
+                $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('text/plain; charset=utf-8')
+                $content.Headers.ContentLength = [long]$fileStream.Length
+                $request.Content = $content
+                $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec 15
+                $statusCode = [int]$response.StatusCode
+                if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                    return
+                }
+                $errorInfo = Get-HttpResponseErrorInfo -Response $response
             }
             catch {
-                $errorInfo = Get-ApiErrorInfo -ErrorRecord $_
-                if ($errorInfo.StatusCode -eq 401 -and $attempt -lt 2) {
-                    $forceRefresh = $true
-                    continue
+                $errorInfo = [pscustomobject]@{
+                    StatusCode = 0
+                    Message    = $_.Exception.Message
+                    RetryAfter = ''
                 }
-                throw ('Log archive upload failed (HTTP {0}): {1}' -f $errorInfo.StatusCode, $errorInfo.Message)
             }
+            finally {
+                if ($response) { try { $response.Dispose() } catch { } }
+                if ($content) { try { $content.Dispose() } catch { } }
+                if ($fileStream) { try { $fileStream.Dispose() } catch { } }
+                if ($request) { try { $request.Dispose() } catch { } }
+            }
+            if ($null -eq $errorInfo) {
+                $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Log archive upload failed.'; RetryAfter = '' }
+            }
+            if ($errorInfo.StatusCode -eq 401 -and $attempt -lt 2) {
+                $forceRefresh = $true
+                continue
+            }
+            throw ('Log archive upload failed (HTTP {0}): {1}' -f $errorInfo.StatusCode, $errorInfo.Message)
         }
     }
     finally {
@@ -844,7 +969,7 @@ function Send-CloudLogEntries {
                 continue
             }
             if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt 2) {
-                Start-Sleep -Seconds 1
+                Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
                 continue
             }
             throw ('Cloud Logging request failed (HTTP {0}): {1}' -f $errorInfo.StatusCode, $errorInfo.Message)
@@ -895,12 +1020,17 @@ function Complete-CloudLogging {
 function Get-BackupFingerprint {
     param(
         [Parameter(Mandatory = $true)][System.IO.FileInfo[]]$Files,
-        [Parameter(Mandatory = $true)][string]$RootPath
+        [Parameter(Mandatory = $true)][string]$RootPath,
+        [switch]$Presorted
     )
 
     $root = $RootPath.TrimEnd([char[]]@('\', '/'))
     $manifest = New-Object System.Text.StringBuilder
-    foreach ($file in ($Files | Sort-Object FullName)) {
+    $orderedFiles = $Files
+    if (-not $Presorted) {
+        $orderedFiles = @($Files | Sort-Object FullName)
+    }
+    foreach ($file in $orderedFiles) {
         $relativePath = $file.FullName.Substring($root.Length).TrimStart([char[]]@('\', '/'))
         [void]$manifest.AppendLine(
             ('{0}|{1}|{2}' -f $relativePath, $file.Length, $file.LastWriteTimeUtc.Ticks)
@@ -1074,7 +1204,7 @@ function Read-ServiceAccount {
     param([Parameter(Mandatory = $true)][string]$Path)
 
     try {
-        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
         $json = $raw | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
@@ -1095,9 +1225,29 @@ function Read-ServiceAccount {
     if (-not $clientEmail -or -not $privateKey) {
         throw "Service account JSON is missing client_email or private_key: $Path"
     }
-    $tokenUri = 'https://oauth2.googleapis.com/token'
+    $defaultTokenUri = 'https://oauth2.googleapis.com/token'
+    $tokenUri = $defaultTokenUri
     if ($json.PSObject.Properties['token_uri'] -and $json.token_uri) {
-        $tokenUri = [string]$json.token_uri
+        $candidateTokenUri = ([string]$json.token_uri).Trim()
+        $tokenUriTrusted = $false
+        try {
+            $parsedTokenUri = [Uri]$candidateTokenUri
+            if ($parsedTokenUri.IsAbsoluteUri -and $parsedTokenUri.Scheme -eq 'https') {
+                $tokenHost = $parsedTokenUri.Host.ToLowerInvariant()
+                if ($tokenHost -eq 'oauth2.googleapis.com' -or $tokenHost.EndsWith('.googleapis.com', [System.StringComparison]::Ordinal)) {
+                    $tokenUriTrusted = $true
+                }
+            }
+        }
+        catch {
+            $tokenUriTrusted = $false
+        }
+        if ($tokenUriTrusted) {
+            $tokenUri = $candidateTokenUri
+        }
+        else {
+            Write-LocalLogWarning ("Ignoring untrusted token_uri '{0}' in service account JSON; using {1}." -f $candidateTokenUri, $defaultTokenUri)
+        }
     }
     $projectId = ''
     if ($json.PSObject.Properties['project_id'] -and $json.project_id) {
@@ -1155,7 +1305,7 @@ function Read-GoogleCredential {
     param([Parameter(Mandatory = $true)][string]$Path)
 
     try {
-        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
         $json = $raw | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
@@ -1311,9 +1461,27 @@ function Get-ApiErrorInfo {
     if (-not $message) {
         $message = 'Unknown error.'
     }
+    $retryAfter = ''
+    if ($null -ne $response) {
+        try {
+            if ($response.PSObject.Properties['Headers'] -and $null -ne $response.Headers) {
+                $retryAfter = Get-ResponseHeaderValue -Headers $response.Headers -Name 'Retry-After'
+            }
+        }
+        catch { }
+        if (-not $retryAfter) {
+            try {
+                if ($response.PSObject.Properties['Content'] -and $null -ne $response.Content -and $response.Content.PSObject.Properties['Headers'] -and $null -ne $response.Content.Headers) {
+                    $retryAfter = Get-ResponseHeaderValue -Headers $response.Content.Headers -Name 'Retry-After'
+                }
+            }
+            catch { }
+        }
+    }
     return [pscustomobject]@{
         StatusCode = $statusCode
         Message    = $message
+        RetryAfter = $retryAfter
     }
 }
 
@@ -1324,8 +1492,29 @@ function Test-TransientStatusCode {
 }
 
 function Get-RetryDelaySeconds {
-    param([Parameter(Mandatory = $true)][int]$Attempt)
+    param(
+        [Parameter(Mandatory = $true)][int]$Attempt,
+        [AllowEmptyString()][string]$RetryAfter = ''
+    )
 
+    if ($RetryAfter -and $RetryAfter.Trim()) {
+        $retryAfterText = $RetryAfter.Trim()
+        $retryAfterSeconds = 0
+        if ([int]::TryParse($retryAfterText, [ref]$retryAfterSeconds) -and $retryAfterSeconds -ge 0) {
+            return [int][Math]::Min(60, $retryAfterSeconds)
+        }
+        $retryAfterDate = [DateTimeOffset]::MinValue
+        try {
+            if ([DateTimeOffset]::TryParse($retryAfterText, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$retryAfterDate)) {
+                $retryAfterDelta = [int][Math]::Ceiling(($retryAfterDate - [DateTimeOffset]::UtcNow).TotalSeconds)
+                if ($retryAfterDelta -lt 0) {
+                    $retryAfterDelta = 0
+                }
+                return [int][Math]::Min(60, $retryAfterDelta)
+            }
+        }
+        catch { }
+    }
     return [int][Math]::Min(30, [Math]::Pow(2, [Math]::Max(0, $Attempt - 1)))
 }
 
@@ -1370,11 +1559,141 @@ function Get-ResponseHeaderValue {
     return ''
 }
 
-function Get-MetadataServerTokenUri {
-    $metadataHost = 'metadata.google.internal'
-    if ($env:GCE_METADATA_HOST -and $env:GCE_METADATA_HOST.Trim()) {
-        $metadataHost = $env:GCE_METADATA_HOST.Trim()
+function Get-GcsHttpClient {
+    if ($null -ne $script:GcsHttpClient) {
+        return $script:GcsHttpClient
     }
+    try {
+        if (-not ('System.Net.Http.HttpClient' -as [type])) {
+            Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+        }
+    }
+    catch { }
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+    $script:GcsHttpClient = $client
+    return $client
+}
+
+function Invoke-HttpClientRequest {
+    param(
+        [Parameter(Mandatory = $true)][System.Net.Http.HttpClient]$Client,
+        [Parameter(Mandatory = $true)][System.Net.Http.HttpRequestMessage]$Request,
+        [int]$TimeoutSec = 120
+    )
+
+    $cts = New-Object System.Threading.CancellationTokenSource
+    try {
+        $cts.CancelAfter([TimeSpan]::FromSeconds([Math]::Max(1, $TimeoutSec)))
+        $task = $Client.SendAsync($Request, $cts.Token)
+        return $task.GetAwaiter().GetResult()
+    }
+    finally {
+        $cts.Dispose()
+    }
+}
+
+function Get-HttpResponseErrorInfo {
+    param([Parameter(Mandatory = $true)][System.Net.Http.HttpResponseMessage]$Response)
+
+    $statusCode = 0
+    $message = ''
+    $retryAfter = ''
+    try { $statusCode = [int]$Response.StatusCode } catch { }
+    try {
+        if ($null -ne $Response.Headers) {
+            $retryAfter = Get-ResponseHeaderValue -Headers $Response.Headers -Name 'Retry-After'
+        }
+    }
+    catch { }
+    $bodyText = ''
+    try {
+        if ($null -ne $Response.Content) {
+            $readTask = $Response.Content.ReadAsStringAsync()
+            $bodyText = [string]$readTask.GetAwaiter().GetResult()
+        }
+    }
+    catch { }
+    if ($bodyText -and $bodyText.Trim()) {
+        try {
+            $parsed = $bodyText | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $parsed) {
+                if ($parsed.PSObject.Properties['error'] -and $null -ne $parsed.error) {
+                    if ($parsed.error -is [string]) {
+                        $message = [string]$parsed.error
+                        if ($parsed.PSObject.Properties['error_description'] -and $parsed.error_description) {
+                            $message = [string]$parsed.error_description
+                        }
+                    }
+                    elseif ($parsed.error.PSObject.Properties['message'] -and $parsed.error.message) {
+                        $message = [string]$parsed.error.message
+                    }
+                }
+                elseif ($parsed.PSObject.Properties['error_description'] -and $parsed.error_description) {
+                    $message = [string]$parsed.error_description
+                }
+            }
+        }
+        catch { }
+        if (-not $message) {
+            $message = $bodyText.Trim()
+            if ($message.Length -gt 500) {
+                $message = $message.Substring(0, 500)
+            }
+        }
+    }
+    if (-not $message) {
+        try {
+            $message = ('HTTP {0} {1}' -f $statusCode, $Response.ReasonPhrase).Trim()
+        }
+        catch {
+            $message = 'Unknown error.'
+        }
+    }
+    return [pscustomobject]@{
+        StatusCode = $statusCode
+        Message    = $message
+        RetryAfter = $retryAfter
+    }
+}
+
+function Get-MetadataServerHost {
+    $metadataHost = 'metadata.google.internal'
+    $configured = [string]$env:GCE_METADATA_HOST
+    if (-not $configured -or -not $configured.Trim()) {
+        return $metadataHost
+    }
+    $candidate = $configured.Trim()
+    # Only accept a bare host (optionally host:port) without scheme, path,
+    # userinfo or whitespace so the override cannot inject another URL.
+    if ($candidate -match '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$') {
+        $hostOnly = $candidate
+        $portValid = $true
+        $colonIndex = $hostOnly.LastIndexOf(':')
+        if ($colonIndex -gt 0) {
+            $hostOnly = $hostOnly.Substring(0, $colonIndex)
+            $portText = $candidate.Substring($colonIndex + 1)
+            $portNumber = 0
+            if (-not [int]::TryParse($portText, [ref]$portNumber)) {
+                $portValid = $false
+            }
+            elseif ($portNumber -lt 1 -or $portNumber -gt 65535) {
+                $portValid = $false
+            }
+        }
+        if ($portValid) {
+            $normalizedHost = $hostOnly.ToLowerInvariant()
+            if ($normalizedHost -eq 'metadata.google.internal' -or $normalizedHost -eq 'localhost' -or $normalizedHost -match '^\d{1,3}(\.\d{1,3}){3}$') {
+                return $candidate
+            }
+        }
+    }
+    Write-LocalLogWarning ("Ignoring invalid GCE_METADATA_HOST '{0}'; using metadata.google.internal." -f $candidate)
+    return $metadataHost
+}
+
+function Get-MetadataServerTokenUri {
+    $metadataHost = Get-MetadataServerHost
     return ('http://{0}/computeMetadata/v1/instance/service-accounts/default/token' -f $metadataHost)
 }
 
@@ -1389,10 +1708,7 @@ function Get-MetadataServerToken {
 }
 
 function Get-MetadataServerProjectId {
-    $metadataHost = 'metadata.google.internal'
-    if ($env:GCE_METADATA_HOST -and $env:GCE_METADATA_HOST.Trim()) {
-        $metadataHost = $env:GCE_METADATA_HOST.Trim()
-    }
+    $metadataHost = Get-MetadataServerHost
     try {
         $value = Invoke-RestMethod -Method Get -Uri ('http://{0}/computeMetadata/v1/project/project-id' -f $metadataHost) -Headers @{ 'Metadata-Flavor' = 'Google' } -TimeoutSec 3 -ErrorAction Stop
         return ([string]$value).Trim()
@@ -1438,7 +1754,7 @@ function Invoke-OAuthTokenRequest {
         catch {
             $errorInfo = Get-ApiErrorInfo -ErrorRecord $_
             if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
-                Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt)
+                Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
                 continue
             }
             throw "Google authentication failed: $($errorInfo.Message)"
@@ -1461,9 +1777,14 @@ function Get-AuthToken {
         'ServiceAccount' {
             $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
             $headerJson = [ordered]@{ alg = 'RS256'; typ = 'JWT' } | ConvertTo-Json -Compress
+            # Request Cloud Logging scope only when cloud logging is enabled for this run.
+            $oauthScope = 'https://www.googleapis.com/auth/devstorage.read_write'
+            if ($script:CloudLoggingActive -ne $false) {
+                $oauthScope += ' https://www.googleapis.com/auth/logging.write'
+            }
             $claimsJson = [ordered]@{
                 iss   = $script:Credential.ClientEmail
-                scope = 'https://www.googleapis.com/auth/devstorage.read_write https://www.googleapis.com/auth/logging.write'
+                scope = $oauthScope
                 aud   = $script:Credential.TokenUri
                 iat   = [long]$now
                 exp   = [long]($now + 3600)
@@ -1494,7 +1815,7 @@ function Get-AuthToken {
                 catch {
                     $errorInfo = Get-ApiErrorInfo -ErrorRecord $_
                     if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
-                        Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt)
+                        Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
                         continue
                     }
                     throw "Google metadata server authentication failed: $($errorInfo.Message)"
@@ -1563,7 +1884,7 @@ function Invoke-GcsJsonRequest {
                 return $null
             }
             if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
-                Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt)
+                Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
                 continue
             }
             throw ('Cloud Storage request {0} {1} failed (HTTP {2}): {3}' -f $Method, $Uri, $errorInfo.StatusCode, $errorInfo.Message)
@@ -1581,46 +1902,351 @@ function Send-GcsFile {
 
     $encodedBucket = [Uri]::EscapeDataString($Bucket)
     $encodedName = [Uri]::EscapeDataString($ObjectName)
-    $attempt = 0
-    $forceRefresh = $false
+    $client = Get-GcsHttpClient
+    $smallFileThreshold = [long](8 * 1024 * 1024)
 
-    while ($true) {
-        $attempt++
-        $token = Get-AuthToken -ForceRefresh:$forceRefresh
+    if ($Length -le $smallFileThreshold) {
+        # Small files (including empty ones) use a single streamed media upload.
+        $mediaUri = '{0}/b/{1}/o?uploadType=media&name={2}' -f $script:GcsUploadBase, $encodedBucket, $encodedName
+        $attempt = 0
         $forceRefresh = $false
-        try {
-            if ($Length -eq 0) {
-                $uri = '{0}/b/{1}/o?uploadType=media&name={2}' -f $script:GcsUploadBase, $encodedBucket, $encodedName
-                [void](Invoke-WebRequest -Method 'Post' -Uri $uri -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/octet-stream' -InFile $FilePath -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop)
-                return
+        while ($true) {
+            $attempt++
+            $fileInfo = [System.IO.FileInfo]::new($FilePath)
+            if (-not $fileInfo.Exists) {
+                throw ('Upload of ''{0}'' failed: file not found: {1}' -f $ObjectName, $FilePath)
             }
-
-            $initUri = '{0}/b/{1}/o?uploadType=resumable' -f $script:GcsUploadBase, $encodedBucket
-            $metadata = [ordered]@{ name = $ObjectName } | ConvertTo-Json -Compress
-            $initResponse = Invoke-WebRequest -Method 'Post' -Uri $initUri -Headers @{ Authorization = "Bearer $token"; 'X-Upload-Content-Type' = 'application/octet-stream' } -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($metadata)) -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
-            $location = Get-ResponseHeaderValue -Headers $initResponse.Headers -Name 'Location'
-            if (-not $location) {
-                throw 'The resumable upload session did not return a Location header.'
+            $actualLength = [long]$fileInfo.Length
+            $token = Get-AuthToken -ForceRefresh:$forceRefresh
+            $forceRefresh = $false
+            $request = $null
+            $content = $null
+            $fileStream = $null
+            $response = $null
+            $errorInfo = $null
+            try {
+                $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$mediaUri)
+                [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
+                if ($actualLength -le 0) {
+                    $emptyBytes = [byte[]]@()
+                    $content = [System.Net.Http.ByteArrayContent]::new($emptyBytes)
+                    $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
+                    $content.Headers.ContentLength = [long]0
+                }
+                else {
+                    $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                    $content = [System.Net.Http.StreamContent]::new($fileStream)
+                    $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
+                    $content.Headers.ContentLength = [long]$actualLength
+                }
+                $request.Content = $content
+                $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec 120
+                $statusCode = [int]$response.StatusCode
+                if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                    return
+                }
+                $errorInfo = Get-HttpResponseErrorInfo -Response $response
             }
-
-            $putResponse = Invoke-WebRequest -Method 'Put' -Uri $location -Headers @{ Authorization = "Bearer $token"; 'Content-Range' = ('bytes 0-{0}/{1}' -f ($Length - 1), $Length) } -ContentType 'application/octet-stream' -InFile $FilePath -UseBasicParsing -TimeoutSec 3600 -ErrorAction Stop
-            if ($putResponse.StatusCode -ge 200 -and $putResponse.StatusCode -lt 300) {
-                return
+            catch {
+                $errorInfo = [pscustomobject]@{
+                    StatusCode = 0
+                    Message    = $_.Exception.Message
+                    RetryAfter = ''
+                }
             }
-            throw "Unexpected HTTP status $($putResponse.StatusCode)."
-        }
-        catch {
-            $errorInfo = Get-ApiErrorInfo -ErrorRecord $_
+            finally {
+                if ($response) { try { $response.Dispose() } catch { } }
+                if ($content) { try { $content.Dispose() } catch { } }
+                if ($fileStream) { try { $fileStream.Dispose() } catch { } }
+                if ($request) { try { $request.Dispose() } catch { } }
+            }
+            if ($null -eq $errorInfo) {
+                $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload failed with no response.'; RetryAfter = '' }
+            }
             if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
                 $forceRefresh = $true
                 continue
             }
             if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
-                Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt)
+                Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
                 continue
             }
             throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
         }
+    }
+
+    # Larger files use a resumable session created once and resumed by offset.
+    $initUri = '{0}/b/{1}/o?uploadType=resumable' -f $script:GcsUploadBase, $encodedBucket
+    $metadata = [ordered]@{ name = $ObjectName } | ConvertTo-Json -Compress
+    $attempt = 0
+    $forceRefresh = $false
+    $sessionUri = ''
+    while (-not $sessionUri) {
+        $attempt++
+        $token = Get-AuthToken -ForceRefresh:$forceRefresh
+        $forceRefresh = $false
+        $request = $null
+        $content = $null
+        $response = $null
+        $errorInfo = $null
+        try {
+            $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$initUri)
+            [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
+            [void]$request.Headers.TryAddWithoutValidation('X-Upload-Content-Type', 'application/octet-stream')
+            $metadataBytes = [System.Text.Encoding]::UTF8.GetBytes($metadata)
+            $content = [System.Net.Http.ByteArrayContent]::new($metadataBytes)
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/json; charset=utf-8')
+            $request.Content = $content
+            $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec 120
+            $statusCode = [int]$response.StatusCode
+            if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                $location = Get-ResponseHeaderValue -Headers $response.Headers -Name 'Location'
+                if ($location) {
+                    $sessionUri = $location
+                }
+                else {
+                    $errorInfo = [pscustomobject]@{
+                        StatusCode = 0
+                        Message    = 'The resumable upload session did not return a Location header.'
+                        RetryAfter = ''
+                    }
+                }
+            }
+            else {
+                $errorInfo = Get-HttpResponseErrorInfo -Response $response
+            }
+        }
+        catch {
+            $errorInfo = [pscustomobject]@{
+                StatusCode = 0
+                Message    = $_.Exception.Message
+                RetryAfter = ''
+            }
+        }
+        finally {
+            if ($response) { try { $response.Dispose() } catch { } }
+            if ($content) { try { $content.Dispose() } catch { } }
+            if ($request) { try { $request.Dispose() } catch { } }
+        }
+        if ($sessionUri) {
+            break
+        }
+        if ($null -eq $errorInfo) {
+            $errorInfo = [pscustomobject]@{ StatusCode = 0; Message = 'Upload session creation failed.'; RetryAfter = '' }
+        }
+        if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
+            $forceRefresh = $true
+            continue
+        }
+        if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
+            Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
+            continue
+        }
+        throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+    }
+
+    $committedOffset = [long]0
+    $needsStatusQuery = $false
+    $failureCount = 0
+    $fullRangeConfirmCount = 0
+    $maxNoProgressAttempts = [Math]::Max(1, [int]$script:MaxAttempts)
+    while ($true) {
+        $token = Get-AuthToken -ForceRefresh:$forceRefresh
+        $forceRefresh = $false
+        $errorInfo = $null
+        $fatalError = $null
+        $progressMade = $false
+        $fullRangeWait = $false
+        $putNoProgress = $false
+
+        if ($needsStatusQuery) {
+            $request = $null
+            $content = $null
+            $response = $null
+            try {
+                $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, [Uri]$sessionUri)
+                [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
+                $content = [System.Net.Http.StringContent]::new('')
+                $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
+                $content.Headers.ContentLength = [long]0
+                [void]$content.Headers.TryAddWithoutValidation('Content-Range', ('bytes */{0}' -f $Length))
+                $request.Content = $content
+                $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec 120
+                $statusCode = [int]$response.StatusCode
+                if ($statusCode -eq 200 -or $statusCode -eq 201) {
+                    return
+                }
+                if ($statusCode -eq 308) {
+                    $queriedOffset = [long]0
+                    $rangeHeader = Get-ResponseHeaderValue -Headers $response.Headers -Name 'Range'
+                    if ($rangeHeader -and ($rangeHeader -match 'bytes=0-(\d+)')) {
+                        $queriedOffset = [long]$Matches[1] + 1
+                    }
+                    if ($queriedOffset -gt $committedOffset) {
+                        $progressMade = $true
+                    }
+                    $committedOffset = $queriedOffset
+                    if ($committedOffset -ge $Length) {
+                        # Full range reported by a 308 is not final success; require
+                        # an explicit 200/201 from a subsequent status query.
+                        $needsStatusQuery = $true
+                        $fullRangeWait = $true
+                        $fullRangeConfirmCount++
+                        if ($fullRangeConfirmCount -ge $maxNoProgressAttempts) {
+                            $fatalError = [pscustomobject]@{
+                                StatusCode = 0
+                                Message    = 'The resumable upload did not complete.'
+                                RetryAfter = ''
+                            }
+                        }
+                    }
+                    else {
+                        $fullRangeConfirmCount = 0
+                        $needsStatusQuery = $false
+                    }
+                }
+                else {
+                    $errorInfo = Get-HttpResponseErrorInfo -Response $response
+                }
+            }
+            catch {
+                $errorInfo = [pscustomobject]@{
+                    StatusCode = 0
+                    Message    = $_.Exception.Message
+                    RetryAfter = ''
+                }
+            }
+            finally {
+                if ($response) { try { $response.Dispose() } catch { } }
+                if ($content) { try { $content.Dispose() } catch { } }
+                if ($request) { try { $request.Dispose() } catch { } }
+            }
+        }
+
+        if ($progressMade) {
+            $failureCount = 0
+        }
+
+        if ($null -eq $errorInfo -and $null -eq $fatalError -and -not $needsStatusQuery) {
+            $request = $null
+            $content = $null
+            $fileStream = $null
+            $response = $null
+            try {
+                $rangeStart = $committedOffset
+                $rangeEnd = $Length - 1
+                $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+                [void]$fileStream.Seek($rangeStart, [System.IO.SeekOrigin]::Begin)
+                $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, [Uri]$sessionUri)
+                [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
+                $content = [System.Net.Http.StreamContent]::new($fileStream)
+                $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
+                $content.Headers.ContentLength = [long]($Length - $rangeStart)
+                [void]$content.Headers.TryAddWithoutValidation('Content-Range', ('bytes {0}-{1}/{2}' -f $rangeStart, $rangeEnd, $Length))
+                $request.Content = $content
+                $response = Invoke-HttpClientRequest -Client $client -Request $request -TimeoutSec 3600
+                $statusCode = [int]$response.StatusCode
+                if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                    return
+                }
+                if ($statusCode -eq 308) {
+                    $rangeHeader = Get-ResponseHeaderValue -Headers $response.Headers -Name 'Range'
+                    $newOffset = [long]0
+                    if ($rangeHeader -and ($rangeHeader -match 'bytes=0-(\d+)')) {
+                        $newOffset = [long]$Matches[1] + 1
+                    }
+                    if ($newOffset -gt $committedOffset) {
+                        $committedOffset = $newOffset
+                        $progressMade = $true
+                        $failureCount = 0
+                        $fullRangeConfirmCount = 0
+                        if ($committedOffset -ge $Length) {
+                            # Full range from PUT still needs explicit 200/201 confirmation.
+                            $needsStatusQuery = $true
+                            $fullRangeWait = $true
+                            $fullRangeConfirmCount = 1
+                            if ($fullRangeConfirmCount -ge $maxNoProgressAttempts) {
+                                $fatalError = [pscustomobject]@{
+                                    StatusCode = 0
+                                    Message    = 'The resumable upload did not complete.'
+                                    RetryAfter = ''
+                                }
+                            }
+                        }
+                        else {
+                            $needsStatusQuery = $false
+                        }
+                    }
+                    else {
+                        # 308 without forward progress: bound retries and back off.
+                        $needsStatusQuery = $true
+                        $putNoProgress = $true
+                    }
+                }
+                else {
+                    $errorInfo = Get-HttpResponseErrorInfo -Response $response
+                }
+            }
+            catch {
+                $errorInfo = [pscustomobject]@{
+                    StatusCode = 0
+                    Message    = $_.Exception.Message
+                    RetryAfter = ''
+                }
+            }
+            finally {
+                if ($response) { try { $response.Dispose() } catch { } }
+                if ($content) { try { $content.Dispose() } catch { } }
+                if ($fileStream) { try { $fileStream.Dispose() } catch { } }
+                if ($request) { try { $request.Dispose() } catch { } }
+            }
+        }
+
+        if ($null -ne $fatalError) {
+            throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $fatalError.StatusCode, $fatalError.Message)
+        }
+
+        if ($null -ne $errorInfo) {
+            if ($errorInfo.StatusCode -eq 401) {
+                $failureCount++
+                if ($failureCount -lt $maxNoProgressAttempts) {
+                    $forceRefresh = $true
+                    $needsStatusQuery = $true
+                    continue
+                }
+            }
+            if (Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) {
+                $failureCount++
+                if ($failureCount -lt $maxNoProgressAttempts) {
+                    $needsStatusQuery = $true
+                    Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $failureCount -RetryAfter $errorInfo.RetryAfter)
+                    continue
+                }
+            }
+            throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+        }
+
+        if ($putNoProgress) {
+            $failureCount++
+            if ($failureCount -ge $maxNoProgressAttempts) {
+                throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, 0, 'The resumable upload did not complete.')
+            }
+            Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $failureCount)
+            continue
+        }
+
+        if ($progressMade) {
+            $failureCount = 0
+        }
+
+        if ($fullRangeWait) {
+            Start-Sleep -Seconds ([Math]::Min(5, [Math]::Max(1, $fullRangeConfirmCount)))
+            continue
+        }
+
+        # A 308 with remaining bytes (or a status query showing partial progress):
+        # continue the progress loop without counting it against the failure budget.
+        continue
     }
 }
 
@@ -1701,6 +2327,27 @@ function New-TrayIcon {
                         $graphics.FillRectangle($glyphBrush, 10, 10, 4, 12)
                         $graphics.FillRectangle($glyphBrush, 18, 10, 4, 12)
                     }
+                    'running' {
+                        # Circular sync arrows, distinct from the idle upload arrow.
+                        $glyphPen = [System.Drawing.Pen]::new([System.Drawing.Color]::White, [single]3.2)
+                        $glyphPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+                        $glyphPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+                        $arcRect = [System.Drawing.RectangleF]::new(8, 8, 16, 16)
+                        $graphics.DrawArc($glyphPen, $arcRect, 200, 110)
+                        $graphics.DrawArc($glyphPen, $arcRect, 20, 110)
+                        $topArrow = [System.Drawing.PointF[]]@(
+                            [System.Drawing.PointF]::new(18, 6),
+                            [System.Drawing.PointF]::new(25, 11),
+                            [System.Drawing.PointF]::new(19, 14)
+                        )
+                        $graphics.FillPolygon($glyphBrush, $topArrow)
+                        $bottomArrow = [System.Drawing.PointF[]]@(
+                            [System.Drawing.PointF]::new(14, 26),
+                            [System.Drawing.PointF]::new(7, 21),
+                            [System.Drawing.PointF]::new(13, 18)
+                        )
+                        $graphics.FillPolygon($glyphBrush, $bottomArrow)
+                    }
                     default {
                         $arrowPoints = [System.Drawing.PointF[]]@(
                             [System.Drawing.PointF]::new(16, 7),
@@ -1726,9 +2373,31 @@ function New-TrayIcon {
             $graphics.Dispose()
         }
 
-        $icon = [System.Drawing.Icon]::FromHandle($bitmap.GetHicon())
+        $hIcon = $bitmap.GetHicon()
+        $iconFromHandle = [System.Drawing.Icon]::FromHandle($hIcon)
+        # Icon.FromHandle does not own the HICON, so clone it into an owned icon
+        # and release the native handle. If DestroyIcon is unavailable the small
+        # handle leak is bounded to the few cached tray icons.
+        $ownedIcon = [System.Drawing.Icon]::new($iconFromHandle, $iconFromHandle.Size)
+        $iconFromHandle.Dispose()
+        try {
+            if (-not ('TallyBackup.NativeIconMethods' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace TallyBackup {
+    public static class NativeIconMethods {
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+    }
+}
+'@
+            }
+            [void][TallyBackup.NativeIconMethods]::DestroyIcon($hIcon)
+        }
+        catch { }
         return [pscustomobject]@{
-            Icon   = $icon
+            Icon   = $ownedIcon
             Bitmap = $bitmap
         }
     }
@@ -2930,7 +3599,7 @@ function Show-SettingsDialog {
                 }
                 $serviceAccountValid = $false
                 try {
-                    $serviceAccountData = Get-Content -LiteralPath $fullServiceAccount -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $serviceAccountData = Get-Content -LiteralPath $fullServiceAccount -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
                     if ($null -ne $serviceAccountData) {
                         $credentialType = ''
                         if ($serviceAccountData.PSObject.Properties['type'] -and $serviceAccountData.type) {
@@ -3470,10 +4139,66 @@ if ($isSyncMode) {
     $script:LogArchiveBasePrefix = ''
     $script:CloudRunStartedAt = Get-Date
     $script:GcsUploadBase = 'https://storage.googleapis.com/upload/storage/v1'
+    $script:GcsHttpClient = $null
     $script:MaxAttempts = 4
     $script:Credential = $null
     $script:AccessToken = ''
     $script:AccessTokenRefreshAt = [DateTime]::MinValue
+    $script:CloudLoggingActive = -not [bool]$NoCloudLogging
+
+    # Cross-process mutex so tray-launched and manual syncs cannot overlap.
+    $syncMutex = $null
+    $syncMutexAcquired = $false
+    $globalMutexUnavailable = $false
+    try {
+        $mutexCreatedNew = $false
+        $candidateMutex = [System.Threading.Mutex]::new($false, 'Global\LangharTallyBackupSync', [ref]$mutexCreatedNew)
+        try {
+            $syncMutexAcquired = $candidateMutex.WaitOne(0)
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            $syncMutexAcquired = $true
+        }
+        if ($syncMutexAcquired) {
+            $syncMutex = $candidateMutex
+        }
+        else {
+            try { $candidateMutex.Dispose() } catch { }
+        }
+    }
+    catch {
+        $globalMutexUnavailable = $true
+    }
+    if ($globalMutexUnavailable) {
+        try {
+            $mutexCreatedNew = $false
+            $candidateMutex = [System.Threading.Mutex]::new($false, 'Local\LangharTallyBackupSync', [ref]$mutexCreatedNew)
+            try {
+                $syncMutexAcquired = $candidateMutex.WaitOne(0)
+            }
+            catch [System.Threading.AbandonedMutexException] {
+                $syncMutexAcquired = $true
+            }
+            if ($syncMutexAcquired) {
+                $syncMutex = $candidateMutex
+            }
+            else {
+                try { $candidateMutex.Dispose() } catch { }
+            }
+        }
+        catch {
+            # If named mutexes are entirely unavailable, continue without one.
+            $syncMutexAcquired = $true
+        }
+    }
+    if (-not $syncMutexAcquired) {
+        Write-Log 'Skipped: another sync is already running.'
+        try {
+            if ($syncMutex) { $syncMutex.Dispose() }
+        }
+        catch { }
+        exit 0
+    }
 
     try {
         if (-not $SourcePath -or -not $SourcePath.Trim()) {
@@ -3496,10 +4221,13 @@ if ($isSyncMode) {
         $script:LogPath = Get-FullPath -Path $script:LogPath
         $script:StatePath = Get-FullPath -Path $script:StatePath
 
-        if (Test-PathIsWithin -Path $script:LogPath -ParentPath $SourcePath) {
+        $sourcePathForCheck = Resolve-ComparablePath -Path $SourcePath
+        $logPathForCheck = Resolve-ComparablePath -Path $script:LogPath
+        $statePathForCheck = Resolve-ComparablePath -Path $script:StatePath
+        if (Test-PathIsWithin -Path $logPathForCheck -ParentPath $sourcePathForCheck) {
             throw "LogPath must be outside the backup source folder: $script:LogPath"
         }
-        if (Test-PathIsWithin -Path $script:StatePath -ParentPath $SourcePath) {
+        if (Test-PathIsWithin -Path $statePathForCheck -ParentPath $sourcePathForCheck) {
             throw "StatePath must be outside the backup source folder: $script:StatePath"
         }
         $pathsValidated = $true
@@ -3583,9 +4311,8 @@ if ($isSyncMode) {
         else {
             $companyPrefix = $companySegment
         }
-        $companyBucketUri = 'gs://{0}/{1}' -f $bucketName, $companyPrefix
 
-        $files = @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force)
+        $files = @(Get-ChildItem -LiteralPath $SourcePath -File -Recurse -Force | Sort-Object FullName)
         if ($files.Count -eq 0) {
             throw "No files were found in the backup source folder: $SourcePath"
         }
@@ -3595,9 +4322,10 @@ if ($isSyncMode) {
         # separate company segment in front of it.
         $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
         $sourceLeaf = Split-Path -Leaf $sourceRoot
-        $backupEntries = @()
+        $backupEntries = New-Object System.Collections.Generic.List[object]
         $uploadFolders = New-Object System.Collections.Generic.List[string]
-        foreach ($file in ($files | Sort-Object FullName)) {
+        $uploadFoldersSeen = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($file in $files) {
             $relativePath = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
             $lastSlash = $relativePath.LastIndexOf('/')
             if ($lastSlash -ge 0) {
@@ -3611,18 +4339,28 @@ if ($isSyncMode) {
             if ($bucketFolderPrefix) {
                 $folderPath = '{0}/{1}' -f $bucketFolderPrefix, $folderPath
             }
-            $backupEntries += [pscustomobject]@{
+            [void]$backupEntries.Add([pscustomobject]@{
                 File       = $file
                 FolderPath = $folderPath
                 FileName   = $fileName
-            }
-            if (-not $uploadFolders.Contains($folderPath)) {
+            })
+            if ($uploadFoldersSeen.Add($folderPath)) {
                 [void]$uploadFolders.Add($folderPath)
             }
         }
 
         $uploadRootPrefix = if ($uploadFolders.Count -eq 1) { $uploadFolders[0] } else { $companyPrefix }
         $backupUriBase = 'gs://{0}/{1}' -f $bucketName, $uploadRootPrefix
+        $destinationKey = $backupUriBase
+        $sortedUploadFolders = @($uploadFolders | Sort-Object)
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $folderHashBytes = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($sortedUploadFolders -join "`n")))
+        }
+        finally {
+            $sha256.Dispose()
+        }
+        $uploadFoldersHash = (($folderHashBytes | ForEach-Object { $_.ToString('x2') }) -join '')
 
         if (-not $NoLogArchive) {
             $logSegment = $uploadRootPrefix
@@ -3644,11 +4382,37 @@ if ($isSyncMode) {
             exit 0
         }
 
-        $fingerprint = Get-BackupFingerprint -Files $files -RootPath $SourcePath
+        $fingerprint = Get-BackupFingerprint -Files $files -RootPath $SourcePath -Presorted
         if (Test-Path -LiteralPath $script:StatePath -PathType Leaf) {
-            $state = Get-Content -LiteralPath $script:StatePath -Raw | ConvertFrom-Json
-            $stateHasNewLayout = ([string]$state.SnapshotUri) -match '/daily/\d{4}-\d{2}-\d{2}/[^/]+$'
-            if ($state.Fingerprint -eq $fingerprint -and [string]$state.CompanyName -eq $companySegment -and $stateHasNewLayout) {
+            $state = $null
+            $stateReadError = $null
+            try {
+                $rawState = Get-Content -LiteralPath $script:StatePath -Raw -Encoding UTF8 -ErrorAction Stop
+                if ($rawState -and $rawState.Trim()) {
+                    $state = $rawState | ConvertFrom-Json -ErrorAction Stop
+                }
+            }
+            catch {
+                $stateReadError = $_.Exception.Message
+            }
+            if ($stateReadError) {
+                Write-LocalLogWarning ("Ignoring unreadable sync state '{0}': {1}" -f $script:StatePath, $stateReadError)
+                $state = $null
+            }
+            $stateHasNewLayout = $false
+            $stateDestination = ''
+            $stateUploadFoldersHash = ''
+            if ($null -ne $state) {
+                $stateHasNewLayout = ([string]$state.SnapshotUri) -match '/daily/\d{4}-\d{2}-\d{2}/[^/]+$'
+                if ($state.PSObject.Properties['Destination'] -and $state.Destination) {
+                    $stateDestination = [string]$state.Destination
+                }
+                if ($state.PSObject.Properties['UploadFoldersHash'] -and $state.UploadFoldersHash) {
+                    $stateUploadFoldersHash = [string]$state.UploadFoldersHash
+                }
+            }
+            $stateMatchesDestination = ($stateDestination -and $stateUploadFoldersHash -and ($stateDestination -eq $destinationKey) -and ($stateUploadFoldersHash -eq $uploadFoldersHash))
+            if ($null -ne $state -and $state.Fingerprint -eq $fingerprint -and [string]$state.CompanyName -eq $companySegment -and $stateHasNewLayout -and $stateMatchesDestination) {
                 Write-Log 'Skipped: this backup snapshot was already uploaded.'
                 try { Complete-CloudLogging } catch { }
                 exit 0
@@ -3686,7 +4450,8 @@ if ($isSyncMode) {
                 Fingerprint  = $fingerprint
                 FileCount    = $files.Count
             } | ConvertTo-Json
-            Set-Content -LiteralPath $markerPath -Value $marker -Encoding UTF8
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($markerPath, $marker, $utf8NoBom)
 
             try {
                 $markerLength = [long](Get-Item -LiteralPath $markerPath).Length
@@ -3706,12 +4471,24 @@ if ($isSyncMode) {
                 New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
             }
             $newState = [ordered]@{
-                Fingerprint = $fingerprint
-                CompanyName = $companySegment
-                SnapshotUri = $dailyUri
-                CompletedUtc = [DateTime]::UtcNow.ToString('o')
+                Fingerprint       = $fingerprint
+                CompanyName       = $companySegment
+                SnapshotUri       = $dailyUri
+                Destination       = $destinationKey
+                UploadFoldersHash = $uploadFoldersHash
+                CompletedUtc      = [DateTime]::UtcNow.ToString('o')
             } | ConvertTo-Json
-            Set-Content -LiteralPath $script:StatePath -Value $newState -Encoding UTF8
+            $stateTempPath = '{0}.tmp' -f $script:StatePath
+            try {
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                [System.IO.File]::WriteAllText($stateTempPath, $newState, $utf8NoBom)
+                Move-Item -LiteralPath $stateTempPath -Destination $script:StatePath -Force
+            }
+            finally {
+                if (Test-Path -LiteralPath $stateTempPath) {
+                    Remove-Item -LiteralPath $stateTempPath -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
 
         Write-Log ("Sync completed: {0}" -f $dailyUri)
@@ -3720,7 +4497,27 @@ if ($isSyncMode) {
     }
     catch {
         $message = $_.Exception.Message
-        if ($pathsValidated) {
+        $canLogFailure = $pathsValidated
+        if (-not $canLogFailure) {
+            # Validation failed before pathsValidated: still log the reason when
+            # it is safe to write to the log path (never inside the source).
+            try {
+                if ($SourcePath -and $SourcePath.Trim()) {
+                    $candidateSource = Resolve-ComparablePath -Path (Get-FullPath -Path $SourcePath)
+                    $candidateLog = Resolve-ComparablePath -Path (Get-FullPath -Path $script:LogPath)
+                    if (-not (Test-PathIsWithin -Path $candidateLog -ParentPath $candidateSource)) {
+                        $canLogFailure = $true
+                    }
+                }
+                else {
+                    $canLogFailure = $true
+                }
+            }
+            catch {
+                $canLogFailure = $false
+            }
+        }
+        if ($canLogFailure) {
             try {
                 Write-Log "ERROR: $message"
             }
@@ -3742,6 +4539,15 @@ if ($isSyncMode) {
         catch { }
         if ($markerPath -and (Test-Path -LiteralPath $markerPath)) {
             Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        }
+        if ($syncMutex) {
+            try { $syncMutex.ReleaseMutex() } catch { }
+            try { $syncMutex.Dispose() } catch { }
+            $syncMutex = $null
+        }
+        if ($script:GcsHttpClient) {
+            try { $script:GcsHttpClient.Dispose() } catch { }
+            $script:GcsHttpClient = $null
         }
     }
 }
@@ -3995,29 +4801,81 @@ else {
                 Copy-Item -LiteralPath $script:ScriptPath -Destination $installedScriptPath -Force
 
                 $sourceAssets = Join-Path $sourceDir 'assets'
+                $targetAssets = Join-Path $installDir 'assets'
+                $launcherLogPath = Join-Path $installDir 'sync-tally-backups.log'
+                # Runtime-only asset allowlist (do not ship docs or previews).
+                $assetAllowlist = @(
+                    'tally-backup.ico',
+                    'brand-mark.png',
+                    'tray\tray-error.ico',
+                    'tray\tray-idle.ico',
+                    'tray\tray-ok.ico',
+                    'tray\tray-paused.ico',
+                    'tray\tray-running.ico',
+                    'fonts\NexaTextPro-Regular.ttf',
+                    'fonts\NexaTextPro-Bold.ttf',
+                    'fonts\NexaTextPro-VF.ttf'
+                )
                 if (Test-Path -LiteralPath $sourceAssets -PathType Container) {
                     try {
-                        $targetAssets = Join-Path $installDir 'assets'
                         if (-not (Test-Path -LiteralPath $targetAssets)) {
                             New-Item -ItemType Directory -Path $targetAssets -Force | Out-Null
                         }
                         $assetsRoot = (Get-Item -LiteralPath $sourceAssets).FullName.TrimEnd([char[]]@('\', '/'))
-                        Get-ChildItem -LiteralPath $assetsRoot -Recurse -File -Force | ForEach-Object {
-                            $relativePath = $_.FullName.Substring($assetsRoot.Length).TrimStart([char[]]@('\', '/'))
-                            $destinationPath = Join-Path $targetAssets $relativePath
-                            $destinationDir = Split-Path -Parent $destinationPath
-                            if ($destinationDir -and -not (Test-Path -LiteralPath $destinationDir)) {
-                                New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
+                        foreach ($relativeAsset in $assetAllowlist) {
+                            $sourceAssetPath = Join-Path $assetsRoot $relativeAsset
+                            if (-not (Test-Path -LiteralPath $sourceAssetPath -PathType Leaf)) {
+                                continue
                             }
-                            Copy-Item -LiteralPath $_.FullName -Destination $destinationPath -Force
+                            try {
+                                $destinationPath = Join-Path $targetAssets $relativeAsset
+                                $destinationDir = Split-Path -Parent $destinationPath
+                                if ($destinationDir -and -not (Test-Path -LiteralPath $destinationDir)) {
+                                    New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
+                                }
+                                Copy-Item -LiteralPath $sourceAssetPath -Destination $destinationPath -Force
+                            }
+                            catch {
+                                $warningMessage = ('Could not copy asset ''{0}'': {1}' -f $relativeAsset, $_.Exception.Message)
+                                Write-Warning $warningMessage
+                                Write-LauncherLog -LogPath $launcherLogPath -Message ('WARN: ' + $warningMessage)
+                            }
+                        }
+                        # Prune stale runtime asset files that are no longer shipped.
+                        $allowSet = @{}
+                        foreach ($allowedAsset in $assetAllowlist) {
+                            $allowSet[$allowedAsset.ToLowerInvariant()] = $true
+                        }
+                        Get-ChildItem -LiteralPath $targetAssets -Recurse -File -Force | ForEach-Object {
+                            $relativeInstalled = $_.FullName.Substring((Get-Item -LiteralPath $targetAssets).FullName.TrimEnd([char[]]@('\', '/')).Length).TrimStart([char[]]@('\', '/')).Replace('/', '\')
+                            if (-not $allowSet.ContainsKey($relativeInstalled.ToLowerInvariant())) {
+                                try {
+                                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                                }
+                                catch {
+                                    $warningMessage = ('Could not remove stale asset ''{0}'': {1}' -f $relativeInstalled, $_.Exception.Message)
+                                    Write-Warning $warningMessage
+                                    Write-LauncherLog -LogPath $launcherLogPath -Message ('WARN: ' + $warningMessage)
+                                }
+                            }
                         }
                     }
                     catch {
-                        Write-Warning ('Could not copy image assets: ' + $_.Exception.Message)
+                        $warningMessage = 'Could not copy image assets: ' + $_.Exception.Message
+                        Write-Warning $warningMessage
+                        Write-LauncherLog -LogPath $launcherLogPath -Message ('WARN: ' + $warningMessage)
                     }
                 }
 
                 $script:AppDir = $installDir
+                $script:AssetDir = Join-Path $script:AppDir 'assets'
+                $script:TrayAssetDir = Join-Path $script:AssetDir 'tray'
+                $script:AppIconPath = Join-Path $script:AssetDir 'tally-backup.ico'
+                $script:BrandMarkPath = Join-Path $script:AssetDir 'brand-mark.png'
+                $script:BrandFontRegularPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Regular.ttf'
+                $script:BrandFontBoldPath = Join-Path (Join-Path $script:AssetDir 'fonts') 'NexaTextPro-Bold.ttf'
+                $script:LogPath = Join-Path $script:AppDir 'sync-tally-backups.log'
+                $script:StatePath = Join-Path $script:AppDir 'sync-tally-backups.state.json'
                 $launcherPath = $installedScriptPath
                 $trayScript = $installedScriptPath
             }
