@@ -50,6 +50,7 @@ BeforeAll {
         'Get-VersionedObjectNamesFromSortedLeaves',
         'Add-GcsExistingObjects',
         'New-GcsMirrorUploadPlan',
+        'Send-GcsUploadBatch',
         'New-HttpErrorInfo',
         'Get-Md5HexFromBase64',
         'Get-BackupFingerprint',
@@ -587,6 +588,34 @@ Describe 'Remove-UploadedLocalBackupFiles' {
         $result.DeletedCount | Should -Be 0
         $result.SkippedCount | Should -Be 1
         $result.FailedCount | Should -Be 0
+    }
+
+    It 'deletes every file from a generic list built by the sync engine' {
+        $source = Join-Path $TestDrive 'cleanup-list'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $fileA = Join-Path $source 'a.001'
+        $fileB = Join-Path $source 'b.001'
+        Set-Content -LiteralPath $fileA -Value 'first backup'
+        Set-Content -LiteralPath $fileB -Value 'second backup'
+        $files = @(Get-BackupSourceFiles -SourcePath $source)
+        $entries = New-Object System.Collections.Generic.List[object]
+        foreach ($file in $files) {
+            [void]$entries.Add([pscustomobject]@{ File = $file; RelativePath = $file.Name })
+        }
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 2
+        $result.FailedCount | Should -Be 0
+        (Test-Path -LiteralPath $fileA) | Should -Be $false
+        (Test-Path -LiteralPath $fileB) | Should -Be $false
+    }
+}
+
+Describe 'Send-GcsUploadBatch' {
+    It 'returns zero for an empty upload plan so already-uploaded files can still be cleaned up' {
+        $empty = New-Object System.Collections.Generic.List[object]
+        (Send-GcsUploadBatch -Bucket 'test-bucket' -Entries $empty) | Should -Be 0
     }
 }
 

@@ -44,6 +44,22 @@ elseif ($isSyncMode) {
     }
     $uploadStarted = $false
     $deleteUploadedLocalFiles = [bool]$DeleteUploadedFiles
+    $forceRemoteVerify = [bool]$ForceRemoteVerify
+    # Honor the same settings file the tray uses when sync runs directly (for
+    # example from a scheduled task) and the switches were not passed.
+    try {
+        $syncConfigPath = if ($ConfigPath -and $ConfigPath.Trim()) { Get-FullPath -Path $ConfigPath.Trim() } else { Join-Path $script:AppDir 'sync-tally-backups.config.json' }
+        if (Test-Path -LiteralPath $syncConfigPath -PathType Leaf) {
+            $syncConfig = Read-ConfigFromPath -Path $syncConfigPath
+            if (-not $PSBoundParameters.ContainsKey('DeleteUploadedFiles')) {
+                $deleteUploadedLocalFiles = [bool]$syncConfig.DeleteUploadedFiles
+            }
+            if (-not $PSBoundParameters.ContainsKey('ForceRemoteVerify')) {
+                $forceRemoteVerify = [bool]$syncConfig.VerifyRemoteEverySync
+            }
+        }
+    }
+    catch { }
     $bucketName = ''
     $companySegment = ''
     $targetUri = ''
@@ -417,14 +433,14 @@ elseif ($isSyncMode) {
             # local snapshot skips listing the bucket on the fast path, so
             # objects removed outside the app would otherwise never be restored.
             $stateNeedsRemoteVerify = $true
-            if (-not $ForceRemoteVerify -and $null -ne $stateVerifiedUtc) {
+            if (-not $forceRemoteVerify -and $null -ne $stateVerifiedUtc) {
                 $verifyAge = [DateTime]::UtcNow - $stateVerifiedUtc
                 if ($verifyAge -ge [TimeSpan]::Zero -and $verifyAge -lt [TimeSpan]::FromHours([double]$script:RemoteVerifyIntervalHours)) {
                     $stateNeedsRemoteVerify = $false
                 }
             }
             if ($stateSnapshotMatches -and $stateNeedsRemoteVerify) {
-                $verifyReason = if ($ForceRemoteVerify) { 'remote verification was requested' } else { 'the Cloud Storage listing is due for verification' }
+                $verifyReason = if ($forceRemoteVerify) { 'remote verification was requested' } else { 'the Cloud Storage listing is due for verification' }
                 Write-Log -Message ("Local backup files match the last uploaded snapshot, but {0}; confirming remote objects." -f $verifyReason) -Event 'sync_log' -Fields ([ordered]@{
                     status      = 'verifying'
                     files_total = $files.Count
@@ -761,7 +777,7 @@ elseif ($isTrayMode) {
 
     if ($env:OS -eq 'Windows_NT' -and [System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
         $defaultConfigPath = Join-Path $script:AppDir 'sync-tally-backups.config.json'
-        $relaunchArgs = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File {0} -Tray' -f (ConvertTo-QuotedArgument $script:ScriptPath)
+        $relaunchArgs = '-NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File {0} -Tray' -f (ConvertTo-QuotedArgument $script:ScriptPath)
         if ($script:ConfigPath -ne $defaultConfigPath) {
             $relaunchArgs += ' -ConfigPath {0}' -f (ConvertTo-QuotedArgument $script:ConfigPath)
         }

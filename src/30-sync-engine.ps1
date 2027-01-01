@@ -864,28 +864,42 @@ function Remove-UploadedLocalBackupFiles {
             continue
         }
 
-        try {
-            # Delete permanently; System.IO.File.Delete never uses the Recycle
-            # Bin. Clear the read-only attribute first because .NET refuses to
-            # delete read-only files on Windows.
-            $deleteAttributes = [System.IO.File]::GetAttributes($path)
-            if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-                $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
-                [System.IO.File]::SetAttributes($path, $updatedAttributes)
+        $deleteSucceeded = $false
+        $lastDeleteError = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                # Delete permanently; System.IO.File.Delete never uses the Recycle
+                # Bin. Clear the read-only attribute first because .NET refuses to
+                # delete read-only files on Windows.
+                $deleteAttributes = [System.IO.File]::GetAttributes($path)
+                if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
+                    [System.IO.File]::SetAttributes($path, $updatedAttributes)
+                }
+                [System.IO.File]::Delete($path)
+                $lastDeleteError = $null
             }
-            [System.IO.File]::Delete($path)
+            catch {
+                $lastDeleteError = $_
+            }
+            if (-not (Test-Path -LiteralPath $path)) {
+                $deleteSucceeded = $true
+                break
+            }
+            # Tally or antivirus scanning can briefly hold a freshly written
+            # backup open; retry before reporting that it could not be deleted.
+            if ($attempt -lt 3) {
+                Start-Sleep -Milliseconds (150 * $attempt)
+            }
         }
-        catch {
+        if (-not $deleteSucceeded) {
+            $deleteReason = 'The file still exists after deletion.'
+            if ($null -ne $lastDeleteError) {
+                $deleteReason = [string]$lastDeleteError.Exception.Message
+            }
             [void]$failed.Add([pscustomobject]@{
                 Path   = $path
-                Reason = $_.Exception.Message
-            })
-            continue
-        }
-        if (Test-Path -LiteralPath $path) {
-            [void]$failed.Add([pscustomobject]@{
-                Path   = $path
-                Reason = 'The file still exists after deletion.'
+                Reason = $deleteReason
             })
             continue
         }
@@ -1675,7 +1689,7 @@ function New-GcsMirrorUploadPlan {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
         [Parameter(Mandatory = $true)][string]$JsonBase,
-        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
         [Parameter(Mandatory = $true)][string[]]$UploadFolders,
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null,
         [int]$HashCacheRevalidateDays = 30,
@@ -1903,9 +1917,13 @@ function New-GcsMirrorUploadPlan {
 function Send-GcsUploadBatch {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
-        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null
     )
+
+    if (@($Entries).Count -eq 0) {
+        return 0
+    }
 
     $client = Get-GcsHttpClient
     $smallThreshold = [long]$script:SmallFileUploadThreshold

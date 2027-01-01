@@ -3453,28 +3453,42 @@ function Remove-UploadedLocalBackupFiles {
             continue
         }
 
-        try {
-            # Delete permanently; System.IO.File.Delete never uses the Recycle
-            # Bin. Clear the read-only attribute first because .NET refuses to
-            # delete read-only files on Windows.
-            $deleteAttributes = [System.IO.File]::GetAttributes($path)
-            if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-                $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
-                [System.IO.File]::SetAttributes($path, $updatedAttributes)
+        $deleteSucceeded = $false
+        $lastDeleteError = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                # Delete permanently; System.IO.File.Delete never uses the Recycle
+                # Bin. Clear the read-only attribute first because .NET refuses to
+                # delete read-only files on Windows.
+                $deleteAttributes = [System.IO.File]::GetAttributes($path)
+                if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
+                    [System.IO.File]::SetAttributes($path, $updatedAttributes)
+                }
+                [System.IO.File]::Delete($path)
+                $lastDeleteError = $null
             }
-            [System.IO.File]::Delete($path)
+            catch {
+                $lastDeleteError = $_
+            }
+            if (-not (Test-Path -LiteralPath $path)) {
+                $deleteSucceeded = $true
+                break
+            }
+            # Tally or antivirus scanning can briefly hold a freshly written
+            # backup open; retry before reporting that it could not be deleted.
+            if ($attempt -lt 3) {
+                Start-Sleep -Milliseconds (150 * $attempt)
+            }
         }
-        catch {
+        if (-not $deleteSucceeded) {
+            $deleteReason = 'The file still exists after deletion.'
+            if ($null -ne $lastDeleteError) {
+                $deleteReason = [string]$lastDeleteError.Exception.Message
+            }
             [void]$failed.Add([pscustomobject]@{
                 Path   = $path
-                Reason = $_.Exception.Message
-            })
-            continue
-        }
-        if (Test-Path -LiteralPath $path) {
-            [void]$failed.Add([pscustomobject]@{
-                Path   = $path
-                Reason = 'The file still exists after deletion.'
+                Reason = $deleteReason
             })
             continue
         }
@@ -4264,7 +4278,7 @@ function New-GcsMirrorUploadPlan {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
         [Parameter(Mandatory = $true)][string]$JsonBase,
-        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
         [Parameter(Mandatory = $true)][string[]]$UploadFolders,
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null,
         [int]$HashCacheRevalidateDays = 30,
@@ -4492,9 +4506,13 @@ function New-GcsMirrorUploadPlan {
 function Send-GcsUploadBatch {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
-        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null
     )
+
+    if (@($Entries).Count -eq 0) {
+        return 0
+    }
 
     $client = Get-GcsHttpClient
     $smallThreshold = [long]$script:SmallFileUploadThreshold
@@ -8542,6 +8560,22 @@ elseif ($isSyncMode) {
     }
     $uploadStarted = $false
     $deleteUploadedLocalFiles = [bool]$DeleteUploadedFiles
+    $forceRemoteVerify = [bool]$ForceRemoteVerify
+    # Honor the same settings file the tray uses when sync runs directly (for
+    # example from a scheduled task) and the switches were not passed.
+    try {
+        $syncConfigPath = if ($ConfigPath -and $ConfigPath.Trim()) { Get-FullPath -Path $ConfigPath.Trim() } else { Join-Path $script:AppDir 'sync-tally-backups.config.json' }
+        if (Test-Path -LiteralPath $syncConfigPath -PathType Leaf) {
+            $syncConfig = Read-ConfigFromPath -Path $syncConfigPath
+            if (-not $PSBoundParameters.ContainsKey('DeleteUploadedFiles')) {
+                $deleteUploadedLocalFiles = [bool]$syncConfig.DeleteUploadedFiles
+            }
+            if (-not $PSBoundParameters.ContainsKey('ForceRemoteVerify')) {
+                $forceRemoteVerify = [bool]$syncConfig.VerifyRemoteEverySync
+            }
+        }
+    }
+    catch { }
     $bucketName = ''
     $companySegment = ''
     $targetUri = ''
@@ -8915,14 +8949,14 @@ elseif ($isSyncMode) {
             # local snapshot skips listing the bucket on the fast path, so
             # objects removed outside the app would otherwise never be restored.
             $stateNeedsRemoteVerify = $true
-            if (-not $ForceRemoteVerify -and $null -ne $stateVerifiedUtc) {
+            if (-not $forceRemoteVerify -and $null -ne $stateVerifiedUtc) {
                 $verifyAge = [DateTime]::UtcNow - $stateVerifiedUtc
                 if ($verifyAge -ge [TimeSpan]::Zero -and $verifyAge -lt [TimeSpan]::FromHours([double]$script:RemoteVerifyIntervalHours)) {
                     $stateNeedsRemoteVerify = $false
                 }
             }
             if ($stateSnapshotMatches -and $stateNeedsRemoteVerify) {
-                $verifyReason = if ($ForceRemoteVerify) { 'remote verification was requested' } else { 'the Cloud Storage listing is due for verification' }
+                $verifyReason = if ($forceRemoteVerify) { 'remote verification was requested' } else { 'the Cloud Storage listing is due for verification' }
                 Write-Log -Message ("Local backup files match the last uploaded snapshot, but {0}; confirming remote objects." -f $verifyReason) -Event 'sync_log' -Fields ([ordered]@{
                     status      = 'verifying'
                     files_total = $files.Count
@@ -9259,7 +9293,7 @@ elseif ($isTrayMode) {
 
     if ($env:OS -eq 'Windows_NT' -and [System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
         $defaultConfigPath = Join-Path $script:AppDir 'sync-tally-backups.config.json'
-        $relaunchArgs = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File {0} -Tray' -f (ConvertTo-QuotedArgument $script:ScriptPath)
+        $relaunchArgs = '-NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File {0} -Tray' -f (ConvertTo-QuotedArgument $script:ScriptPath)
         if ($script:ConfigPath -ne $defaultConfigPath) {
             $relaunchArgs += ' -ConfigPath {0}' -f (ConvertTo-QuotedArgument $script:ConfigPath)
         }
