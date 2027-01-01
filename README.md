@@ -66,10 +66,12 @@ to finish, closes, runs the installer silently and restarts the new version.
   replaces the app files and restarts the tray. There is no separate launcher
   script.
 
-To publish a release, bump `$script:AppVersion` in `src/00-entry.ps1`, rebuild
-(`python3 tools/build.py`), commit, and push a `v<version>` tag. The GitHub
-Actions workflow rejects tags that do not match `v<AppVersion>`, builds
-`dist/Tally-Backup-Setup-<version>.exe` and attaches it to the release.
+To publish a release, commit your changes and push a `v<version>` tag. The tag
+is the source of truth: the GitHub Actions workflow stamps that version into the
+release build of `Tally-Backup.ps1`, builds
+`dist/Tally-Backup-Setup-<version>.exe` and attaches it to the release. Local
+builds use the nearest reachable `v<version>` git tag, or `$script:AppVersion` in
+`src/00-entry.ps1` if the repository has no tags.
 
 ### Uninstall
 
@@ -87,13 +89,17 @@ on Windows.
 python3 tools/build.py              # rebuild Tally-Backup.ps1 from src/
 python3 tools/build.py --check      # verify Tally-Backup.ps1 matches src/
 python3 tools/build-installer.py    # build dist/Tally-Backup-Setup-<version>.exe
+python3 tools/build-installer.py --tag v1.2.3   # build for a release tag
 python3 tools/build-installer.py --check   # validate installer inputs
 ```
 
-The installer version comes from `$script:AppVersion` in `src/00-entry.ps1`.
-The GitHub Actions workflow `.github/workflows/build-installer.yml` builds the
-installer on `windows-latest`, uploads it as an artifact, and attaches it to the
-GitHub release for `v*` tags.
+Release builds take the version from the `--tag` argument (for example
+`v1.2.3`), stamp it into the built `Tally-Backup.ps1`, and compile the installer
+with the same version. Without `--tag`, local builds use the nearest reachable
+`v<version>` git tag, falling back to `$script:AppVersion` in `src/00-entry.ps1`
+when no tags exist. The GitHub Actions workflow
+`.github/workflows/build-installer.yml` passes the pushed `v*` tag to the build,
+uploads the installer as an artifact, and attaches it to the GitHub release.
 
 ## Tests
 
