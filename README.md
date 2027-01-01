@@ -62,8 +62,8 @@ to finish, closes, runs the installer silently and restarts the new version.
 
 To publish a release, bump `$script:AppVersion` in `src/00-entry.ps1`, rebuild
 (`python3 tools/build.py`), commit, and push a `v<version>` tag. The GitHub
-Actions workflow builds `dist/Tally-Backup-Setup-<version>.exe` and attaches it
-to the release.
+Actions workflow rejects tags that do not match `v<AppVersion>`, builds
+`dist/Tally-Backup-Setup-<version>.exe` and attaches it to the release.
 
 ### Uninstall
 

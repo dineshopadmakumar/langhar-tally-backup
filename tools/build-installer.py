@@ -69,6 +69,17 @@ def read_version() -> str:
     return version
 
 
+def check_release_tag(version: str, tag: str) -> None:
+    tag_text = (tag or "").strip()
+    expected = f"v{version}"
+    if tag_text != expected:
+        fail(
+            f"release tag '{tag_text}' does not match AppVersion '{version}' "
+            f"(expected '{expected}'). Bump $script:AppVersion in src/00-entry.ps1, "
+            "rebuild Tally-Backup.ps1 with tools/build.py, and tag the release again."
+        )
+
+
 def check_text_file(path: Path, kind: str) -> str:
     if not path.exists():
         fail(f"missing {path.relative_to(ROOT)}")
@@ -169,9 +180,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build the Tally Backup Windows installer with Inno Setup 6.")
     parser.add_argument("--check", action="store_true", help="validate installer inputs without compiling")
     parser.add_argument("--iscc", metavar="PATH", help="path to ISCC.exe (default: search PATH and Program Files)")
+    parser.add_argument("--tag", metavar="TAG", help="require this release tag (for example v1.2.3) to match AppVersion")
     args = parser.parse_args()
 
     version = read_version()
+    if args.tag is not None:
+        check_release_tag(version, args.tag)
 
     if args.check:
         run_build_script("--check")
