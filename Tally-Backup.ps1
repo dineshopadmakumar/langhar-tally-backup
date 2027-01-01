@@ -283,7 +283,7 @@ $script:MetadataHttpClient = $null
 $script:MetadataProbeContext = $null
 $script:CredentialStatusCache = $null
 $script:CredentialStatusCacheSeconds = 60
-$script:AppVersion = '0.1.3'
+$script:AppVersion = '1.0.2'
 $script:TrayMutexName = 'Local\LangharTallyBackupTray'
 $script:TrayRestartEventName = 'Local\LangharTallyBackupTrayRestart'
 $script:SyncMutexNames = @('Global\LangharTallyBackupSync', 'Local\LangharTallyBackupSync')
@@ -2619,6 +2619,46 @@ function Write-SyncResultFile {
     catch { }
 }
 
+function Read-GcsUploadFileBytes {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][long]$Offset,
+        [Parameter(Mandatory = $true)][long]$Count,
+        [Parameter(Mandatory = $true)][long]$ExpectedLength
+    )
+
+    # Read exactly the bytes declared in Content-Length. Streaming an unbounded
+    # FileStream can write past Content-Length when the file grows during the
+    # upload or when only one chunk of a larger file is being sent.
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $fileLength = [long]$stream.Length
+        if ($fileLength -ne $ExpectedLength) {
+            throw ('The source backup changed during upload: {0}' -f $FilePath)
+        }
+        if ($Count -le 0) {
+            return ,([byte[]]@())
+        }
+        if ($Offset -gt 0) {
+            [void]$stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+        }
+        $buffer = New-Object byte[] ([int]$Count)
+        $readTotal = 0
+        while ($readTotal -lt $buffer.Length) {
+            $read = $stream.Read($buffer, $readTotal, ($buffer.Length - $readTotal))
+            if ($read -le 0) {
+                throw ('The source backup changed during upload: {0}' -f $FilePath)
+            }
+            $readTotal += $read
+        }
+        return ,$buffer
+    }
+    finally {
+        if ($stream) { try { $stream.Dispose() } catch { } }
+    }
+}
+
 function Send-GcsFile {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
@@ -2663,8 +2703,8 @@ function Send-GcsFile {
                     $content.Headers.ContentLength = [long]0
                 }
                 else {
-                    $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-                    $content = [System.Net.Http.StreamContent]::new($fileStream)
+                    $fileBytes = Read-GcsUploadFileBytes -FilePath $FilePath -Offset 0 -Count $actualLength -ExpectedLength $actualLength
+                    $content = [System.Net.Http.ByteArrayContent]::new($fileBytes)
                     $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
                     $content.Headers.ContentLength = [long]$actualLength
                 }
@@ -2691,6 +2731,9 @@ function Send-GcsFile {
             if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
                 $forceRefresh = $true
                 continue
+            }
+            if ($errorInfo.Message -match '(?i)source backup changed') {
+                throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
             }
             if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
                 Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
@@ -2796,11 +2839,10 @@ function Send-GcsFile {
                 $rangeStart = $committedOffset
                 $rangeEnd = [Math]::Min(($Length - 1), ($rangeStart + $chunkSize - 1))
                 $chunkLength = [long]($rangeEnd - $rangeStart + 1)
-                $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-                [void]$fileStream.Seek($rangeStart, [System.IO.SeekOrigin]::Begin)
+                $chunkBytes = Read-GcsUploadFileBytes -FilePath $FilePath -Offset $rangeStart -Count $chunkLength -ExpectedLength $Length
                 $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, [Uri]$sessionUri)
                 [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
-                $content = [System.Net.Http.StreamContent]::new($fileStream)
+                $content = [System.Net.Http.ByteArrayContent]::new($chunkBytes)
                 $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
                 $content.Headers.ContentLength = [long]$chunkLength
                 [void]$content.Headers.TryAddWithoutValidation('Content-Range', ('bytes {0}-{1}/{2}' -f $rangeStart, $rangeEnd, $Length))
@@ -2886,6 +2928,9 @@ function Send-GcsFile {
                     continue
                 }
             }
+            if ($errorInfo.Message -match '(?i)source backup changed') {
+                throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+            }
             if (Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) {
                 $failureCount++
                 if ($failureCount -lt $maxNoProgressAttempts) {
@@ -2942,18 +2987,19 @@ function New-GcsSmallUploadContext {
         $mediaUri = '{0}/b/{1}/o?uploadType=media&name={2}{3}' -f $script:GcsUploadBase, $encodedBucket, $encodedName, $precondition
         $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
         $actualLength = [long]$fileStream.Length
+        $fileStream.Dispose()
+        $fileStream = $null
         $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$mediaUri)
         [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $Token")
         if ($actualLength -le 0) {
-            $fileStream.Dispose()
-            $fileStream = $null
             $emptyBytes = [byte[]]@()
             $content = [System.Net.Http.ByteArrayContent]::new($emptyBytes)
             $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
             $content.Headers.ContentLength = [long]0
         }
         else {
-            $content = [System.Net.Http.StreamContent]::new($fileStream)
+            $fileBytes = Read-GcsUploadFileBytes -FilePath $FilePath -Offset 0 -Count $actualLength -ExpectedLength $actualLength
+            $content = [System.Net.Http.ByteArrayContent]::new($fileBytes)
             $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
             $content.Headers.ContentLength = [long]$actualLength
         }
@@ -2978,6 +3024,9 @@ function New-GcsSmallUploadContext {
         }
         elseif ($exception -is [System.UnauthorizedAccessException]) {
             $fatalMessage = ('Upload of ''{0}'' failed: access denied: {1}' -f $ObjectName, $FilePath)
+        }
+        elseif ($exception.Message -match '(?i)source backup changed') {
+            $fatalMessage = ('Upload of ''{0}'' failed: {1}' -f $ObjectName, $exception.Message)
         }
         if ($request) { try { $request.Dispose() } catch { } }
         if ($content) { try { $content.Dispose() } catch { } }
@@ -3096,6 +3145,7 @@ function Get-GcsLargeUploadBootstrapScript {
         'Write-LocalLogWarning',
         'Add-CloudLogBufferEntry',
         'Get-CloudLogEventName',
+        'Read-GcsUploadFileBytes',
         'Send-GcsFile'
     )
     $builder = New-Object System.Text.StringBuilder
