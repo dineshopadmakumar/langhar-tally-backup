@@ -283,7 +283,7 @@ $script:MetadataHttpClient = $null
 $script:MetadataProbeContext = $null
 $script:CredentialStatusCache = $null
 $script:CredentialStatusCacheSeconds = 60
-$script:AppVersion = '1.0.3'
+$script:AppVersion = '1.0.4'
 $script:TrayMutexName = 'Local\LangharTallyBackupTray'
 $script:TrayRestartEventName = 'Local\LangharTallyBackupTrayRestart'
 $script:SyncMutexNames = @('Global\LangharTallyBackupSync', 'Local\LangharTallyBackupSync')
@@ -3388,7 +3388,7 @@ function Remove-UploadedLocalBackupFiles {
     $failed = New-Object System.Collections.Generic.List[object]
 
     $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
-    foreach ($entry in @($Entries)) {
+    foreach ($entry in $Entries) {
         if ($null -eq $entry) { continue }
         $file = $null
         if ($entry.PSObject.Properties['File']) { $file = $entry.File }
@@ -4508,7 +4508,7 @@ function Send-GcsUploadBatch {
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null
     )
 
-    if (@($Entries).Count -eq 0) {
+    if (-not $Entries -or $Entries.Count -eq 0) {
         return 0
     }
 

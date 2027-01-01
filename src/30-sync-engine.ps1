@@ -801,7 +801,7 @@ function Remove-UploadedLocalBackupFiles {
     $failed = New-Object System.Collections.Generic.List[object]
 
     $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
-    foreach ($entry in @($Entries)) {
+    foreach ($entry in $Entries) {
         if ($null -eq $entry) { continue }
         $file = $null
         if ($entry.PSObject.Properties['File']) { $file = $entry.File }
@@ -1921,7 +1921,7 @@ function Send-GcsUploadBatch {
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null
     )
 
-    if (@($Entries).Count -eq 0) {
+    if (-not $Entries -or $Entries.Count -eq 0) {
         return 0
     }
 
