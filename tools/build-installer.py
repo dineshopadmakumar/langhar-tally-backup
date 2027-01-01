@@ -10,8 +10,14 @@ canonical build is the GitHub Actions workflow (.github/workflows/build-installe
 locally on Windows use:
     python tools/build-installer.py
 
+Release builds use the pushed v<version> tag as the source of truth: the tag
+version is stamped into Tally-Backup.ps1 and passed to Inno Setup. Local
+builds without --tag use the nearest reachable v<version> git tag, falling back
+to $script:AppVersion in src/00-entry.ps1 when no tags exist.
+
 Usage:
     python3 tools/build-installer.py                # rebuild script, then compile installer
+    python3 tools/build-installer.py --tag v1.2.3  # build the installer for a release tag
     python3 tools/build-installer.py --check        # validate inputs without compiling
     python3 tools/build-installer.py --iscc PATH    # use a specific ISCC.exe
 """
@@ -69,15 +75,35 @@ def read_version() -> str:
     return version
 
 
-def check_release_tag(version: str, tag: str) -> None:
+def parse_release_tag(tag: str) -> str:
     tag_text = (tag or "").strip()
-    expected = f"v{version}"
-    if tag_text != expected:
-        fail(
-            f"release tag '{tag_text}' does not match AppVersion '{version}' "
-            f"(expected '{expected}'). Bump $script:AppVersion in src/00-entry.ps1, "
-            "rebuild Tally-Backup.ps1 with tools/build.py, and tag the release again."
+    if not tag_text.startswith("v"):
+        fail(f"release tag '{tag_text}' must start with 'v' (for example v1.2.3)")
+    version = tag_text[1:]
+    if not VERSION_PATTERN.match(version):
+        fail(f"release tag '{tag_text}' does not contain a valid version like v1.2.3")
+    return version
+
+
+def latest_git_version() -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
         )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    tag = result.stdout.strip()
+    if not tag.startswith("v"):
+        return None
+    version = tag[1:]
+    if not VERSION_PATTERN.match(version):
+        return None
+    return version
 
 
 def check_text_file(path: Path, kind: str) -> str:
@@ -182,12 +208,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build the Tally Backup Windows installer with Inno Setup 6.")
     parser.add_argument("--check", action="store_true", help="validate installer inputs without compiling")
     parser.add_argument("--iscc", metavar="PATH", help="path to ISCC.exe (default: search PATH and Program Files)")
-    parser.add_argument("--tag", metavar="TAG", help="require this release tag (for example v1.2.3) to match AppVersion")
+    parser.add_argument("--tag", metavar="TAG", help="use this release tag (for example v1.2.3) as the app version")
     args = parser.parse_args()
 
-    version = read_version()
+    source_version = read_version()
     if args.tag is not None:
-        check_release_tag(version, args.tag)
+        version = parse_release_tag(args.tag)
+    else:
+        version = latest_git_version() or source_version
 
     if args.check:
         run_build_script("--check")
@@ -195,7 +223,7 @@ def main() -> int:
         print(f"build-installer: inputs are valid (version {version})")
         return 0
 
-    run_build_script()
+    run_build_script("--version", version)
     check_installer_inputs()
 
     iscc = find_iscc(args.iscc)

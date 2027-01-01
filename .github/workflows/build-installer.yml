@@ -28,7 +28,7 @@ jobs:
       - name: Install Inno Setup 6
         run: choco install innosetup --no-progress -y
 
-      - name: Verify release tag matches AppVersion
+      - name: Validate release tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: python tools/build-installer.py --check --tag "${{ github.ref_name }}"
 
@@ -47,6 +47,11 @@ jobs:
           if ($result.FailedCount -gt 0) { exit 1 }
 
       - name: Build the installer
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python tools/build-installer.py --tag "${{ github.ref_name }}"
+
+      - name: Build the installer (manual run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: python tools/build-installer.py
 
       - name: Upload the installer artifact

@@ -1,7 +1,8 @@
 ; Tally Backup - Windows installer (Inno Setup 6)
 ;
-; Build with tools/build-installer.py, which rebuilds Tally-Backup.ps1, reads
-; the version from src/00-entry.ps1 and passes it as /DAppVersion=<version>.
+; Build with tools/build-installer.py, which rebuilds Tally-Backup.ps1 and
+; passes the release tag version (or, for local builds, the nearest v* git tag
+; with $script:AppVersion in src/00-entry.ps1 as fallback) as /DAppVersion.
 ; The installer is per-user (no elevation) and installs to the same folder the
 ; old ps1 launcher used: %LOCALAPPDATA%\Programs\Tally Backup.
 

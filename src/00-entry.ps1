@@ -52,7 +52,7 @@ Modes:
 Installation (Windows installer)
   Run Tally-Backup-Setup-<version>.exe (built with tools/build-installer.py from
   installer/Tally-Backup.iss; published on GitHub releases by pushing a v<version>
-  tag matching $script:AppVersion). The installer stops a running tray, installs the
+  tag, whose version is stamped into the release build automatically). The installer stops a running tray, installs the
   app files, creates the Start Menu shortcut, and starts the tray again. Installed
   copies update themselves from the latest GitHub release unless AutoUpdate is off.
   Uninstall it from Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
