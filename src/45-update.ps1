@@ -766,9 +766,22 @@ function Invoke-UpdateInstall {
         if ($helperPath) {
             try { Remove-Item -LiteralPath $helperPath -Force -ErrorAction SilentlyContinue } catch { }
         }
-        $script:UpdateState = 'ready'
+        # Do not leave the ready pending installer in place: Update-TrayUpdateState
+        # retries a ready pending install on every timer tick, which would turn
+        # a persistent helper-launch failure into a once-per-second retry loop.
+        $failedInstallerPath = ''
+        if ($Pending -and (Test-HasProperty -InputObject $Pending -Name 'InstallerPath')) {
+            $failedInstallerPath = [string]$Pending.InstallerPath
+        }
+        if ($failedInstallerPath) {
+            try { Remove-Item -LiteralPath $failedInstallerPath -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        $script:PendingUpdateInstall = $null
+        $script:UpdateState = 'idle'
         $script:UpdateStateMessage = ''
+        $script:UpdatingVersion = ''
         $script:LastUpdateError = $_.Exception.Message
+        $script:NextUpdateCheckAt = (Get-Date).AddMinutes([int]$script:UpdateRetryDelayMinutes)
         Write-LocalLogWarning ('Update to v{0} could not start: {1}' -f $version, $_.Exception.Message)
         Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Could not start the update installer. ' + $_.Exception.Message) -IsError
         Update-TrayUi

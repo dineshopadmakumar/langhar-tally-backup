@@ -71,9 +71,10 @@ Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
 Company name resolution (Sync mode)
-  The company folder in the bucket comes from -CompanyName and then the backup folder name.
-  The resolved name is normalised to a lowercased, hyphenated segment (Acme & Co becomes
-  acme-co).
+  The company name comes from -CompanyName and then the backup folder name. It is
+  normalised to a lowercased, hyphenated segment (Acme & Co becomes acme-co) and is
+  recorded in sync state, the result JSON and Cloud Logging labels. The bucket upload
+  path mirrors the folder structure below the source path.
 
 .NOTES
 Requires Windows PowerShell 5.1 (or PowerShell 7) on Windows. Authenticates with Google
@@ -627,18 +628,11 @@ function Update-DestinationLabel {
         return
     }
     $bucketText = ([string]$Ui.TxtBucket.Text).Trim().TrimEnd('/')
-    $companySegment = Get-CompanySegmentFromSourcePath -Path ([string]$Ui.TxtSource.Text)
-    if ($companySegment -and $bucketText) {
-        $Ui.LblDestination.Text = 'Uploads to: {0}/{1}' -f $bucketText, $companySegment
-    }
-    elseif ($companySegment) {
-        $Ui.LblDestination.Text = 'Uploads to: <bucket>/{0}' -f $companySegment
-    }
-    elseif ($bucketText) {
-        $Ui.LblDestination.Text = 'Uploads to: {0}/<company folder name>' -f $bucketText
+    if ($bucketText) {
+        $Ui.LblDestination.Text = 'Uploads to: {0} (folder structure preserved)' -f $bucketText
     }
     else {
-        $Ui.LblDestination.Text = 'Uploads to: <bucket>/<company folder name>'
+        $Ui.LblDestination.Text = 'Uploads to: <bucket> (folder structure preserved)'
     }
 }
 
@@ -918,7 +912,10 @@ function Get-BackupSourceFiles {
                 $fileInfo = [System.IO.FileInfo]::new($filePath)
                 $null = $fileInfo.Length
                 # Skip symlinked files too, not just reparse-point directories.
+                # Log the skip so cloud-backed placeholder files or links are not
+                # silently omitted from backups.
                 if (($fileInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    Write-LocalLogWarning ("Skipping reparse-point file (symbolic link, junction, or cloud placeholder): {0}" -f $filePath)
                     continue
                 }
             }
@@ -943,6 +940,7 @@ function Get-BackupSourceFiles {
                 throw ("Failed to inspect backup folder '{0}': {1}" -f $dirPath, $_.Exception.Message)
             }
             if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Write-LocalLogWarning ("Skipping reparse-point folder (symbolic link or junction): {0}" -f $dirPath)
                 continue
             }
             $stack.Push($dirPath)
@@ -3223,6 +3221,26 @@ function Resolve-HashCachePath {
     return $cacheLeaf
 }
 
+function Get-LocalMd5CacheScope {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [AllowEmptyString()][string]$BucketName = '',
+        [AllowEmptyString()][string]$BucketFolderPrefix = '',
+        [AllowEmptyString()][string]$CompanySegment = ''
+    )
+
+    $sourceRoot = $SourcePath.Trim()
+    if ($sourceRoot) {
+        $sourceRoot = (Resolve-ComparablePath -Path $sourceRoot).TrimEnd([char[]]@('\', '/'))
+        if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+            $sourceRoot = $sourceRoot.ToLowerInvariant()
+        }
+    }
+    # The cache is scoped to one source/destination pair so pointing the app
+    # at another source folder or bucket never reuses hashes from the old one.
+    return ('v1|source={0}|bucket={1}|prefix={2}|company={3}' -f $sourceRoot, ([string]$BucketName).Trim().ToLowerInvariant(), ([string]$BucketFolderPrefix).Trim([char[]]@('/')), ([string]$CompanySegment).Trim())
+}
+
 function Get-BackupFileIdentity {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -3548,7 +3566,10 @@ function Set-LocalMd5CacheFromUpload {
 }
 
 function Read-LocalMd5Cache {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [AllowEmptyString()][string]$CacheScope = ''
+    )
 
     $entries = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([System.StringComparer]::Ordinal)
     $result = [pscustomobject]@{
@@ -3575,6 +3596,17 @@ function Read-LocalMd5Cache {
         }
         if ($version -ne 1) {
             Write-LocalLogWarning ("Ignoring MD5 cache '{0}' with unsupported version {1}." -f $Path, $version)
+            return $result
+        }
+        $documentScope = ''
+        if ($document.PSObject.Properties['Scope'] -and $null -ne $document.Scope) {
+            $documentScope = [string]$document.Scope
+        }
+        if ($CacheScope -and ($documentScope -cne $CacheScope)) {
+            # The cache belongs to a different source/destination (or predates
+            # cache scoping). Discard it and mark it dirty so the next save
+            # rewrites the file with the current scope.
+            $script:HashCacheDirty = $true
             return $result
         }
         $rawEntries = @()
@@ -3625,7 +3657,8 @@ function Save-LocalMd5Cache {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][System.Collections.Generic.Dictionary[string,object]]$Cache,
-        [AllowNull()][string[]]$CurrentRelativePaths = $null
+        [AllowNull()][string[]]$CurrentRelativePaths = $null,
+        [AllowEmptyString()][string]$CacheScope = ''
     )
 
     if (-not $Path) {
@@ -3671,6 +3704,7 @@ function Save-LocalMd5Cache {
         }
         $document = [ordered]@{
             Version = 1
+            Scope   = $CacheScope
             Entries = @($entryList.ToArray())
         }
         $json = $document | ConvertTo-Json -Depth 5
@@ -6184,9 +6218,22 @@ function Invoke-UpdateInstall {
         if ($helperPath) {
             try { Remove-Item -LiteralPath $helperPath -Force -ErrorAction SilentlyContinue } catch { }
         }
-        $script:UpdateState = 'ready'
+        # Do not leave the ready pending installer in place: Update-TrayUpdateState
+        # retries a ready pending install on every timer tick, which would turn
+        # a persistent helper-launch failure into a once-per-second retry loop.
+        $failedInstallerPath = ''
+        if ($Pending -and (Test-HasProperty -InputObject $Pending -Name 'InstallerPath')) {
+            $failedInstallerPath = [string]$Pending.InstallerPath
+        }
+        if ($failedInstallerPath) {
+            try { Remove-Item -LiteralPath $failedInstallerPath -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        $script:PendingUpdateInstall = $null
+        $script:UpdateState = 'idle'
         $script:UpdateStateMessage = ''
+        $script:UpdatingVersion = ''
         $script:LastUpdateError = $_.Exception.Message
+        $script:NextUpdateCheckAt = (Get-Date).AddMinutes([int]$script:UpdateRetryDelayMinutes)
         Write-LocalLogWarning ('Update to v{0} could not start: {1}' -f $version, $_.Exception.Message)
         Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Could not start the update installer. ' + $_.Exception.Message) -IsError
         Update-TrayUi
@@ -7388,7 +7435,7 @@ function Show-SettingsDialog {
         $txtBucket.TabIndex = 0
         $ui.TxtBucket = $txtBucket
 
-        $lblBucketHint = New-SettingsHintLabel -Palette $palette -Text 'The backup folder name is used as the company folder in the bucket.' -Font $hintFont -MaxWidth $fieldControlWidth
+        $lblBucketHint = New-SettingsHintLabel -Palette $palette -Text 'The folder structure below the backup folder is mirrored into the bucket.' -Font $hintFont -MaxWidth $fieldControlWidth
         $bucketStack = New-StackPanel -Palette $palette -Controls @($txtBucket, $lblBucketHint)
 
         $rowBucket = New-FieldRow -Palette $palette -LabelText 'GCS bucket URI' -Control $bucketStack
@@ -7554,8 +7601,8 @@ function Show-SettingsDialog {
         Add-CardRow -Card $bodyLayout -Control $cardCloudLogging
 
         $tips = New-Object System.Windows.Forms.ToolTip
-        $tips.SetToolTip($txtSource, 'Folder containing the completed Tally backup files. Its name is used as the company folder.')
-        $tips.SetToolTip($txtBucket, 'Cloud Storage bucket. The backup folder name is normalised and appended automatically, e.g. gs://langhar-tally-backup/acme-co.')
+        $tips.SetToolTip($txtSource, 'Folder containing the completed Tally backup files. Its folder structure is mirrored into the bucket.')
+        $tips.SetToolTip($txtBucket, 'Cloud Storage bucket. Backup files are uploaded under the folder structure below the backup folder, e.g. gs://langhar-tally-backup/FY 26-27/...')
         $tips.SetToolTip($txtServiceAccount, 'Optional path to a service account key or gcloud ADC JSON file. Leave blank to use gcloud Application Default Credentials or the Compute Engine metadata server. The identity needs Storage Object Admin access to the bucket.')
         $tips.SetToolTip($numStable, 'The sync waits until no file in the backup folder has changed for this many minutes.')
         $tips.SetToolTip($numInterval, 'How often Tally Backup checks the backup folder for new completed backups.')
@@ -7638,7 +7685,7 @@ function Show-SettingsDialog {
                 return
             }
             if (-not (Test-BucketUri -BucketUri $bucketText)) {
-                Show-SettingsWarning -Form $dialogForm -Message 'Enter a Cloud Storage URI like gs://langhar-tally-backup. The backup folder name is added as the company folder automatically.' -Focus $currentUi.TxtBucket
+                Show-SettingsWarning -Form $dialogForm -Message 'Enter a Cloud Storage URI like gs://langhar-tally-backup.' -Focus $currentUi.TxtBucket
                 return
             }
             if (-not (Test-GcpProjectId -GcpProjectId $projectIdText)) {
@@ -7720,7 +7767,7 @@ function Show-SettingsDialog {
                 return
             }
             if (-not (Get-CompanySegmentFromSourcePath -Path $fullSource)) {
-                Show-SettingsWarning -Form $dialogForm -Message 'The backup folder name is used as the company name in the GCS path, but it has no usable letters or digits. Use a folder whose name identifies the company (for example Acme & Co becomes acme-co).' -Focus $currentUi.TxtSource
+                Show-SettingsWarning -Form $dialogForm -Message 'The backup folder name is used as the company name for sync state and Cloud Logging, but it has no usable letters or digits. Use a folder whose name identifies the company (for example Acme & Co becomes acme-co).' -Focus $currentUi.TxtSource
                 return
             }
             if ($logIsInsideSource) {
@@ -7811,18 +7858,26 @@ function Show-SettingsDialog {
 }
 
 function Open-LogFromTray {
-    if ($script:LogPath -and (Test-Path -LiteralPath $script:LogPath -PathType Leaf)) {
-        try {
-            Start-Process -FilePath $script:LogPath
-            return
-        }
-        catch { }
+    $logPath = [string]$script:LogPath
+    if (-not $logPath -or -not (Test-Path -LiteralPath $logPath -PathType Leaf)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            'No log file exists yet.',
+            'Tally Backup',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
     }
-    [System.Windows.Forms.MessageBox]::Show(
-        'No log file exists yet.',
-        'Tally Backup',
-        [System.Windows.Forms.MessageBoxButtons]::OK,
-        [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    try {
+        Start-Process -FilePath $logPath
+    }
+    catch {
+        $message = "Could not open the log file:`n`n$logPath`n`n" + $_.Exception.Message
+        [System.Windows.Forms.MessageBox]::Show(
+            $message,
+            'Tally Backup',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    }
 }
 
 function Show-FailureNotification {
@@ -8285,6 +8340,7 @@ function Complete-SyncRun {
             if ($resultStatus -eq 'pending') {
                 $script:NextRunAt = Get-PendingRetryAt -From $script:LastRunAt
             }
+            $script:LastNotifiedFailure = $null
             Update-TrayUi
             return
         }
@@ -8335,6 +8391,7 @@ function Complete-SyncRun {
         if ($exitCode -eq 2) {
             $script:NextRunAt = Get-PendingRetryAt -From $script:LastRunAt
         }
+        $script:LastNotifiedFailure = $null
         Update-TrayUi
         return
     }
@@ -8352,6 +8409,7 @@ function Complete-SyncRun {
     if ($skippedLine) {
         $script:LastResultKind = 'skipped'
         $script:LastResultDetail = [string]$skippedLine
+        $script:LastNotifiedFailure = $null
         Update-TrayUi
         return
     }
@@ -8457,14 +8515,15 @@ function Exit-TrayForUpdate {
 
 function Exit-TrayForRestart {
     if ($script:SyncProcess) {
+        # Never terminate an in-progress upload just because the installer or
+        # uninstaller asked the tray to close. Stop-tray waits for the tray
+        # mutex and reports the still-running state back to the installer, so
+        # the user can retry after the sync finishes or cancel it explicitly.
         try {
-            if (-not $script:SyncProcess.HasExited) {
-                $script:SyncProcess.Kill()
-            }
+            Write-LocalLogWarning 'Restart requested while a backup sync is running; the tray will stay open until the sync finishes. Run the installer or uninstaller again afterwards.'
         }
         catch { }
-        try { $script:SyncProcess.Dispose() } catch { }
-        $script:SyncProcess = $null
+        return
     }
 
     $script:Exiting = $true
@@ -8472,7 +8531,7 @@ function Exit-TrayForRestart {
         try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
         $script:Timer = $null
     }
-    Write-LocalLogWarning 'Restarting for an update: exiting the tray so the installed script can be replaced.'
+    Write-LocalLogWarning 'Restarting: exiting the tray so the application files can be replaced.'
     [System.Windows.Forms.Application]::Exit()
 }
 # ===== src/90-modes.ps1 =====
@@ -8489,6 +8548,7 @@ if ($isCloudLogFlushMode) {
 elseif ($isSyncMode) {
     $ProgressPreference = 'SilentlyContinue'
     $pathsValidated = $false
+    $localLogPathUnsafe = $false
 
     $script:CloudLogBuffer = New-Object System.Collections.ArrayList
     $script:CloudLogFlushed = $false
@@ -8607,6 +8667,30 @@ elseif ($isSyncMode) {
         if (-not $SourcePath -or -not $SourcePath.Trim()) {
             throw 'Missing required parameter: SourcePath.'
         }
+
+        # Resolve and validate the source/result paths first so no later
+        # validation failure can leave syncResultPathValid true and write the
+        # result file inside the backup source folder.
+        $SourcePath = Get-FullPath -Path $SourcePath
+        $sourcePathForCheck = Resolve-ComparablePath -Path $SourcePath
+        $script:LogPath = Get-FullPath -Path $script:LogPath
+        $logPathForCheck = Resolve-ComparablePath -Path $script:LogPath
+        if (Test-PathIsWithin -Path $logPathForCheck -ParentPath $sourcePathForCheck) {
+            # The detached cloud-log worker writes its local log lines to LogPath;
+            # never let it run when that path is inside the backup source.
+            $localLogPathUnsafe = $true
+        }
+        if ($syncResultPath) {
+            $resultPathForCheck = Resolve-ComparablePath -Path $syncResultPath
+            if (Test-PathIsWithin -Path $resultPathForCheck -ParentPath $sourcePathForCheck) {
+                $syncResultPathValid = $false
+                throw "ResultPath must be outside the backup source folder: $syncResultPath"
+            }
+        }
+        if ($localLogPathUnsafe) {
+            throw "LogPath must be outside the backup source folder: $script:LogPath"
+        }
+
         if (-not (Test-BucketUri -BucketUri $BucketUri)) {
             throw "Invalid BucketUri '$BucketUri'. Use a Cloud Storage URI like gs://langhar-tally-backup or gs://langhar-tally-backup/folder."
         }
@@ -8617,8 +8701,6 @@ elseif ($isSyncMode) {
             throw "Invalid GcpProjectId '$GcpProjectId'. Use a Google Cloud project ID like my-project-123."
         }
 
-        $SourcePath = Get-FullPath -Path $SourcePath
-        $script:LogPath = Get-FullPath -Path $script:LogPath
         $script:StatePath = Get-FullPath -Path $script:StatePath
         $hashCachePathCandidate = Resolve-HashCachePath -StatePath $script:StatePath -HashCachePath $HashCachePath
         if (-not $hashCachePathCandidate) {
@@ -8626,13 +8708,8 @@ elseif ($isSyncMode) {
         }
         $script:HashCachePath = Get-FullPath -Path $hashCachePathCandidate
 
-        $sourcePathForCheck = Resolve-ComparablePath -Path $SourcePath
-        $logPathForCheck = Resolve-ComparablePath -Path $script:LogPath
         $statePathForCheck = Resolve-ComparablePath -Path $script:StatePath
         $hashCachePathForCheck = Resolve-ComparablePath -Path $script:HashCachePath
-        if (Test-PathIsWithin -Path $logPathForCheck -ParentPath $sourcePathForCheck) {
-            throw "LogPath must be outside the backup source folder: $script:LogPath"
-        }
         if (Test-PathIsWithin -Path $statePathForCheck -ParentPath $sourcePathForCheck) {
             throw "StatePath must be outside the backup source folder: $script:StatePath"
         }
@@ -8641,13 +8718,6 @@ elseif ($isSyncMode) {
         }
         if ($hashCachePathForCheck -eq $statePathForCheck -or $hashCachePathForCheck -eq $logPathForCheck) {
             throw "HashCachePath must be different from StatePath and LogPath: $script:HashCachePath"
-        }
-        if ($syncResultPath) {
-            $resultPathForCheck = Resolve-ComparablePath -Path $syncResultPath
-            if (Test-PathIsWithin -Path $resultPathForCheck -ParentPath $sourcePathForCheck) {
-                $syncResultPathValid = $false
-                throw "ResultPath must be outside the backup source folder: $syncResultPath"
-            }
         }
         $pathsValidated = $true
 
@@ -8696,6 +8766,7 @@ elseif ($isSyncMode) {
         else {
             $companyPrefix = $companySegment
         }
+        $hashCacheScope = Get-LocalMd5CacheScope -SourcePath $SourcePath -BucketName $bucketName -BucketFolderPrefix $bucketFolderPrefix -CompanySegment $companySegment
 
         $files = @(Get-BackupSourceFiles -SourcePath $SourcePath)
         if ($files.Count -eq 0) {
@@ -8772,12 +8843,12 @@ elseif ($isSyncMode) {
         $versionTimestamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
 
         if ($DryRun) {
-            $dryRunHashCache = Read-LocalMd5Cache -Path $script:HashCachePath
+            $dryRunHashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope
             try {
                 $dryRunPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $dryRunHashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays -VersionTimestamp $versionTimestamp
             }
             finally {
-                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $dryRunHashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $dryRunHashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
             }
             $dryRunUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
             $dryRunUri = $dryRunUris[0]
@@ -8915,7 +8986,7 @@ elseif ($isSyncMode) {
                 # corruption, upgrade) fill them now instead of leaving the whole
                 # folder to be hashed synchronously during the next changed sync.
                 try {
-                    $warmHashCache = Read-LocalMd5Cache -Path $script:HashCachePath
+                    $warmHashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope
                     $warmCandidates = @(Get-LocalMd5CacheHashCandidates -Entries $backupEntries -Cache $warmHashCache.Entries -RevalidateDays $script:HashCacheRevalidateDays)
                     if ($warmCandidates.Count -gt 0) {
                         $warmStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -8926,7 +8997,7 @@ elseif ($isSyncMode) {
                                 $warmResults = (Complete-LocalMd5HashJob -Job $warmJob).Entries
                                 $warmJob = $null
                                 Merge-LocalMd5HashResults -Cache $warmHashCache.Entries -Results $warmResults
-                                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $warmHashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+                                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $warmHashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
                             }
                             finally {
                                 if ($null -ne $warmJob) {
@@ -8967,12 +9038,12 @@ elseif ($isSyncMode) {
         $targetUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
         $targetUri = $targetUris[0]
 
-        $hashCache = Read-LocalMd5Cache -Path $script:HashCachePath
+        $hashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope
         try {
             $mirrorPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $hashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays -VersionTimestamp $versionTimestamp
         }
         finally {
-            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
         }
         $uploadEntries = $mirrorPlan.UploadEntries
         foreach ($entry in $uploadEntries) {
@@ -8991,7 +9062,7 @@ elseif ($isSyncMode) {
             $uploadedFileCount = Send-GcsUploadBatch -Bucket $bucketName -Entries $uploadEntries -HashCache $hashCache.Entries
         }
         finally {
-            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
         }
         if ($uploadedFileCount -ne $uploadEntries.Count) {
             throw ('Uploaded file count mismatch: expected {0}, uploaded {1}.' -f $uploadEntries.Count, $uploadedFileCount)
@@ -9059,7 +9130,7 @@ elseif ($isSyncMode) {
                         [void]$remainingRelativePaths.Add([string]$entry.RelativePath)
                     }
                 }
-                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths @($remainingRelativePaths.ToArray())
+                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths @($remainingRelativePaths.ToArray()) -CacheScope $hashCacheScope
             }
             catch {
                 Write-LocalLogWarning ("Could not delete uploaded local files: {0}" -f $_.Exception.Message)
@@ -9100,7 +9171,7 @@ elseif ($isSyncMode) {
         $syncResultStatus = 'error'
         $syncResultMessage = $message
         $syncResultSnapshotUri = ''
-        if (-not $NoCloudLogging -and -not $script:CloudLoggingProjectId) {
+        if (-not $localLogPathUnsafe -and -not $NoCloudLogging -and -not $script:CloudLoggingProjectId) {
             try {
                 if (-not $script:Credential) {
                     Initialize-SyncCredential -ServiceAccountJson $ServiceAccountJson
@@ -9163,7 +9234,7 @@ elseif ($isSyncMode) {
                 # Preserve the original failure if logging is unavailable.
             }
         }
-        if (-not $failureLogged -and $script:CloudLoggingProjectId -and $null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+        if (-not $localLogPathUnsafe -and -not $failureLogged -and $script:CloudLoggingProjectId -and $null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
             try {
                 Add-CloudLogBufferEntry -Message "ERROR: $message" -Severity 'ERROR' -Event 'sync_failed' -Fields $errorFields
             }
@@ -9173,16 +9244,32 @@ elseif ($isSyncMode) {
         exit 1
     }
     finally {
-        if ($syncResultPath -and $syncResultPathValid) {
+        $resultWriteSafe = $syncResultPathValid
+        if ($resultWriteSafe -and $syncResultPath -and $SourcePath -and $SourcePath.Trim()) {
+            try {
+                $finalSourcePathForCheck = Resolve-ComparablePath -Path (Get-FullPath -Path $SourcePath)
+                $finalResultPathForCheck = Resolve-ComparablePath -Path $syncResultPath
+                if (Test-PathIsWithin -Path $finalResultPathForCheck -ParentPath $finalSourcePathForCheck) {
+                    $resultWriteSafe = $false
+                }
+            }
+            catch {
+                $resultWriteSafe = $false
+            }
+        }
+        if ($syncResultPath -and $resultWriteSafe) {
             Write-SyncResultFile -Path $syncResultPath -Status $syncResultStatus -Message $syncResultMessage -SnapshotUri $syncResultSnapshotUri -FileCount $syncResultFileCount -CompanyName $syncResultCompany
         }
         # Optional cloud logging runs only after the sync result is durable, in a
         # detached worker with a total flush budget, so a slow logging endpoint
-        # cannot delay sync completion or tray feedback.
-        try {
-            Complete-CloudLogging
+        # cannot delay sync completion or tray feedback. Skip it entirely when
+        # LogPath is inside the backup source.
+        if (-not $localLogPathUnsafe) {
+            try {
+                Complete-CloudLogging
+            }
+            catch { }
         }
-        catch { }
         if ($syncMutex) {
             try { $syncMutex.ReleaseMutex() } catch { }
             try { $syncMutex.Dispose() } catch { }

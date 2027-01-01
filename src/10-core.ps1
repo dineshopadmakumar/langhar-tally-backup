@@ -316,18 +316,11 @@ function Update-DestinationLabel {
         return
     }
     $bucketText = ([string]$Ui.TxtBucket.Text).Trim().TrimEnd('/')
-    $companySegment = Get-CompanySegmentFromSourcePath -Path ([string]$Ui.TxtSource.Text)
-    if ($companySegment -and $bucketText) {
-        $Ui.LblDestination.Text = 'Uploads to: {0}/{1}' -f $bucketText, $companySegment
-    }
-    elseif ($companySegment) {
-        $Ui.LblDestination.Text = 'Uploads to: <bucket>/{0}' -f $companySegment
-    }
-    elseif ($bucketText) {
-        $Ui.LblDestination.Text = 'Uploads to: {0}/<company folder name>' -f $bucketText
+    if ($bucketText) {
+        $Ui.LblDestination.Text = 'Uploads to: {0} (folder structure preserved)' -f $bucketText
     }
     else {
-        $Ui.LblDestination.Text = 'Uploads to: <bucket>/<company folder name>'
+        $Ui.LblDestination.Text = 'Uploads to: <bucket> (folder structure preserved)'
     }
 }
 
@@ -607,7 +600,10 @@ function Get-BackupSourceFiles {
                 $fileInfo = [System.IO.FileInfo]::new($filePath)
                 $null = $fileInfo.Length
                 # Skip symlinked files too, not just reparse-point directories.
+                # Log the skip so cloud-backed placeholder files or links are not
+                # silently omitted from backups.
                 if (($fileInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    Write-LocalLogWarning ("Skipping reparse-point file (symbolic link, junction, or cloud placeholder): {0}" -f $filePath)
                     continue
                 }
             }
@@ -632,6 +628,7 @@ function Get-BackupSourceFiles {
                 throw ("Failed to inspect backup folder '{0}': {1}" -f $dirPath, $_.Exception.Message)
             }
             if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Write-LocalLogWarning ("Skipping reparse-point folder (symbolic link or junction): {0}" -f $dirPath)
                 continue
             }
             $stack.Push($dirPath)

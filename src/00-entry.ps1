@@ -71,9 +71,10 @@ Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
 Company name resolution (Sync mode)
-  The company folder in the bucket comes from -CompanyName and then the backup folder name.
-  The resolved name is normalised to a lowercased, hyphenated segment (Acme & Co becomes
-  acme-co).
+  The company name comes from -CompanyName and then the backup folder name. It is
+  normalised to a lowercased, hyphenated segment (Acme & Co becomes acme-co) and is
+  recorded in sync state, the result JSON and Cloud Logging labels. The bucket upload
+  path mirrors the folder structure below the source path.
 
 .NOTES
 Requires Windows PowerShell 5.1 (or PowerShell 7) on Windows. Authenticates with Google

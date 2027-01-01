@@ -689,6 +689,26 @@ function Resolve-HashCachePath {
     return $cacheLeaf
 }
 
+function Get-LocalMd5CacheScope {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [AllowEmptyString()][string]$BucketName = '',
+        [AllowEmptyString()][string]$BucketFolderPrefix = '',
+        [AllowEmptyString()][string]$CompanySegment = ''
+    )
+
+    $sourceRoot = $SourcePath.Trim()
+    if ($sourceRoot) {
+        $sourceRoot = (Resolve-ComparablePath -Path $sourceRoot).TrimEnd([char[]]@('\', '/'))
+        if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+            $sourceRoot = $sourceRoot.ToLowerInvariant()
+        }
+    }
+    # The cache is scoped to one source/destination pair so pointing the app
+    # at another source folder or bucket never reuses hashes from the old one.
+    return ('v1|source={0}|bucket={1}|prefix={2}|company={3}' -f $sourceRoot, ([string]$BucketName).Trim().ToLowerInvariant(), ([string]$BucketFolderPrefix).Trim([char[]]@('/')), ([string]$CompanySegment).Trim())
+}
+
 function Get-BackupFileIdentity {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -1014,7 +1034,10 @@ function Set-LocalMd5CacheFromUpload {
 }
 
 function Read-LocalMd5Cache {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [AllowEmptyString()][string]$CacheScope = ''
+    )
 
     $entries = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([System.StringComparer]::Ordinal)
     $result = [pscustomobject]@{
@@ -1041,6 +1064,17 @@ function Read-LocalMd5Cache {
         }
         if ($version -ne 1) {
             Write-LocalLogWarning ("Ignoring MD5 cache '{0}' with unsupported version {1}." -f $Path, $version)
+            return $result
+        }
+        $documentScope = ''
+        if ($document.PSObject.Properties['Scope'] -and $null -ne $document.Scope) {
+            $documentScope = [string]$document.Scope
+        }
+        if ($CacheScope -and ($documentScope -cne $CacheScope)) {
+            # The cache belongs to a different source/destination (or predates
+            # cache scoping). Discard it and mark it dirty so the next save
+            # rewrites the file with the current scope.
+            $script:HashCacheDirty = $true
             return $result
         }
         $rawEntries = @()
@@ -1091,7 +1125,8 @@ function Save-LocalMd5Cache {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][System.Collections.Generic.Dictionary[string,object]]$Cache,
-        [AllowNull()][string[]]$CurrentRelativePaths = $null
+        [AllowNull()][string[]]$CurrentRelativePaths = $null,
+        [AllowEmptyString()][string]$CacheScope = ''
     )
 
     if (-not $Path) {
@@ -1137,6 +1172,7 @@ function Save-LocalMd5Cache {
         }
         $document = [ordered]@{
             Version = 1
+            Scope   = $CacheScope
             Entries = @($entryList.ToArray())
         }
         $json = $document | ConvertTo-Json -Depth 5
