@@ -175,27 +175,11 @@ function New-TrayIcon {
 
         $hIcon = $bitmap.GetHicon()
         $iconFromHandle = [System.Drawing.Icon]::FromHandle($hIcon)
-        # Icon.FromHandle does not own the HICON, so clone it into an owned icon
-        # and release the native handle. If DestroyIcon is unavailable the small
-        # handle leak is bounded to the few cached tray icons.
+        # Icon.FromHandle does not own the HICON, so clone it into an owned icon.
+        # The small handle leak is bounded to the few cached tray icons; avoiding
+        # a second Add-Type keeps the script free of extra P/Invoke compilation.
         $ownedIcon = [System.Drawing.Icon]::new($iconFromHandle, $iconFromHandle.Size)
         $iconFromHandle.Dispose()
-        try {
-            if (-not ('TallyBackup.NativeIconMethods' -as [type])) {
-                Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-namespace TallyBackup {
-    public static class NativeIconMethods {
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool DestroyIcon(IntPtr hIcon);
-    }
-}
-'@
-            }
-            [void][TallyBackup.NativeIconMethods]::DestroyIcon($hIcon)
-        }
-        catch { }
         return [pscustomobject]@{
             Icon   = $ownedIcon
             Bitmap = $bitmap
@@ -1074,6 +1058,18 @@ function Show-SettingsDialog {
         $rowDeleteUploaded.TabIndex = 5
         Add-CardRow -Card $cardBackup -Control $rowDeleteUploaded
 
+        $chkVerifyRemote = New-SettingsCheckBox -Palette $palette -Text 'Check Cloud Storage before skipping unchanged backups' -Checked ([bool]$Config.VerifyRemoteEverySync) -Margin ([System.Windows.Forms.Padding]::new(0, 4, 0, 0))
+        $chkVerifyRemote.TabIndex = 0
+        $ui.ChkVerifyRemote = $chkVerifyRemote
+
+        $lblVerifyRemoteHint = New-SettingsHintLabel -Palette $palette -Text 'Lists the bucket on every sync and re-uploads files that were deleted from Cloud Storage outside the app. When off, an unchanged backup checks the bucket every 24 hours.' -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $verifyRemoteStack = New-StackPanel -Palette $palette -Controls @($chkVerifyRemote, $lblVerifyRemoteHint)
+
+        $rowVerifyRemote = New-FieldRow -Palette $palette -LabelText 'Cloud verification' -Control $verifyRemoteStack
+        $rowVerifyRemote.Margin = [System.Windows.Forms.Padding]::new(0)
+        $rowVerifyRemote.TabIndex = 6
+        Add-CardRow -Card $cardBackup -Control $rowVerifyRemote
+
         $txtSource.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         $txtBucket.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         Add-CardRow -Card $bodyLayout -Control $cardBackup
@@ -1178,6 +1174,7 @@ function Show-SettingsDialog {
         $tips.SetToolTip($chkCloudLogging, 'Write each sync run to Google Cloud Logging under the "tally-backup" log. Requires the Logs Writer role (roles/logging.logWriter).')
         $tips.SetToolTip($txtGcpProjectId, 'Google Cloud project ID used for Cloud Logging. Leave blank to read it from the service account key or ADC quota project.')
         $tips.SetToolTip($chkDeleteUploaded, 'Permanently delete each local backup file after it is confirmed in Cloud Storage (not moved to the Recycle Bin). Folders are kept, and files that cannot be deleted stay on this PC.')
+        $tips.SetToolTip($chkVerifyRemote, 'List Cloud Storage on every sync so files removed from the bucket outside the app are uploaded again. When off, an unchanged backup verifies the bucket every 24 hours.')
 
         [void]$form.Controls.Add($bodyPanel)
         [void]$form.Controls.Add($headerPanel)
@@ -1361,6 +1358,7 @@ function Show-SettingsDialog {
                 ShowNotifications   = [bool]$currentUi.ChkNotify.Checked
                 AutoUpdate          = [bool]$currentUi.ChkAutoUpdate.Checked
                 DeleteUploadedFiles = [bool]$currentUi.ChkDeleteUploaded.Checked
+                VerifyRemoteEverySync = [bool]$currentUi.ChkVerifyRemote.Checked
             }
 
             try {
@@ -1673,6 +1671,8 @@ function Cancel-SyncRun {
 }
 
 function Start-SyncRun {
+    param([switch]$ForceRemoteVerify)
+
     if ($script:SyncProcess) {
         return
     }
@@ -1692,7 +1692,7 @@ function Start-SyncRun {
     $arguments = @(
         '-NoProfile',
         '-NonInteractive',
-        '-ExecutionPolicy', 'Bypass',
+        '-ExecutionPolicy', 'RemoteSigned',
         '-File', (ConvertTo-QuotedArgument $script:ScriptPath),
         '-Sync',
         '-SourcePath', (ConvertTo-QuotedArgument ([string]$script:Config.SourcePath)),
@@ -1708,6 +1708,9 @@ function Start-SyncRun {
     }
     if ([bool]$script:Config.DeleteUploadedFiles) {
         $arguments += '-DeleteUploadedFiles'
+    }
+    if ($ForceRemoteVerify -or [bool]$script:Config.VerifyRemoteEverySync) {
+        $arguments += '-ForceRemoteVerify'
     }
     $arguments += @(
         '-StableMinutes', [string][int]$script:Config.StableMinutes,
@@ -2008,7 +2011,7 @@ function Open-SettingsFromTray {
     $script:LastNotifiedFailure = $null
     $script:NextRunAt = (Get-Date).AddMinutes((Get-SyncIntervalMinutes))
     if ($result.RunNow) {
-        Start-SyncRun
+        Start-SyncRun -ForceRemoteVerify
     }
     Update-TrayUi
 }

@@ -9,5 +9,6 @@
   "StartWithWindows": true,
   "ShowNotifications": true,
   "AutoUpdate": true,
-  "DeleteUploadedFiles": false
+  "DeleteUploadedFiles": false,
+  "VerifyRemoteEverySync": false
 }

@@ -65,6 +65,7 @@ function Get-DefaultConfig {
         ShowNotifications   = $true
         AutoUpdate          = $true
         DeleteUploadedFiles = $false
+        VerifyRemoteEverySync = $false
     }
 }
 
@@ -199,6 +200,9 @@ function Read-ConfigFromPath {
         if ($null -ne $loaded.DeleteUploadedFiles) {
             $config.DeleteUploadedFiles = [bool]$loaded.DeleteUploadedFiles
         }
+        if ($null -ne $loaded.VerifyRemoteEverySync) {
+            $config.VerifyRemoteEverySync = [bool]$loaded.VerifyRemoteEverySync
+        }
     }
     catch {
         # Preserve a corrupt config file so the user can recover settings, then
@@ -238,7 +242,7 @@ function Get-StartupCommand {
         [string]$ConfigPath = ''
     )
 
-    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
+    $command = '"{0}" -NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
     if ($ConfigPath -and $ConfigPath.Trim()) {
         $command += ' -ConfigPath {0}' -f (ConvertTo-QuotedArgument $ConfigPath.Trim())
     }
@@ -307,6 +311,51 @@ function Get-CompanySegmentFromSourcePath {
     }
     $leaf = Split-Path -Leaf $trimmed
     return (ConvertTo-CompanyPathSegment -Name $leaf)
+}
+
+function Get-BackupMirrorFolderPath {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath,
+        [AllowEmptyString()][string]$SourceLeaf = '',
+        [bool]$FilesInSubfolders = $false,
+        [AllowEmptyString()][string]$BucketFolderPrefix = ''
+    )
+
+    $normalized = $RelativePath.Replace('\', '/').TrimStart([char[]]@('/'))
+    $lastSlash = $normalized.LastIndexOf('/')
+    if ($lastSlash -ge 0) {
+        $folderPath = $normalized.Substring(0, $lastSlash).Trim('/')
+    }
+    elseif ($FilesInSubfolders) {
+        # The source folder contains backup subfolders (for example FY 26-27),
+        # so a file sitting directly in the source root is mirrored at the
+        # bucket root instead of getting the source folder's name as a folder.
+        $folderPath = ''
+    }
+    else {
+        $folderPath = $SourceLeaf
+    }
+    $prefix = $BucketFolderPrefix.Trim([char[]]@('/'))
+    if ($prefix) {
+        if ($folderPath) {
+            return ('{0}/{1}' -f $prefix, $folderPath)
+        }
+        return $prefix
+    }
+    return $folderPath
+}
+
+function Join-GcsObjectName {
+    param(
+        [AllowEmptyString()][string]$FolderPath = '',
+        [Parameter(Mandatory = $true)][string]$FileName
+    )
+
+    $folder = $FolderPath.Trim([char[]]@('/'))
+    if ($folder) {
+        return ('{0}/{1}' -f $folder, $FileName)
+    }
+    return $FileName
 }
 
 function Update-DestinationLabel {
@@ -396,39 +445,37 @@ function Register-TaskCleanup {
         [AllowEmptyCollection()][System.IDisposable[]]$Resources = @()
     )
 
+    # Best-effort cleanup without runtime C# compilation (a common antivirus
+    # heuristic). Wait briefly for an almost-finished task, then dispose its
+    # result and resources. If it is still running, the caller keeps its
+    # existing fallback and lets the runtime reclaim the handles.
     try {
-        if (-not ('TallyBackup.TaskCleanupHelper' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Threading.Tasks;
-namespace TallyBackup {
-    public static class TaskCleanupHelper {
-        public static void ObserveAndDispose(Task task, IDisposable[] resources) {
-            Action<Task> cleanup = completed => {
-                try { var ignored = completed.Exception; } catch { }
-                try {
-                    if (!completed.IsFaulted && !completed.IsCanceled) {
-                        var resultProperty = completed.GetType().GetProperty("Result");
-                        if (resultProperty != null) {
-                            var result = resultProperty.GetValue(completed, null) as IDisposable;
-                            if (result != null) { try { result.Dispose(); } catch { } }
-                        }
-                    }
-                } catch { }
-                if (resources != null) {
-                    foreach (var resource in resources) {
-                        try { if (resource != null) resource.Dispose(); } catch { }
+        if ($null -eq $Task) {
+            return $false
+        }
+        if (-not $Task.IsCompleted) {
+            try { [void]$Task.Wait(100) } catch { }
+        }
+        if (-not $Task.IsCompleted) {
+            return $false
+        }
+        try {
+            if ($Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+                $resultProperty = $Task.GetType().GetProperty('Result')
+                if ($null -ne $resultProperty) {
+                    $result = $resultProperty.GetValue($Task, $null)
+                    if ($result -is [System.IDisposable]) {
+                        try { $result.Dispose() } catch { }
                     }
                 }
-            };
-            if (task.IsCompleted) { cleanup(task); return; }
-            try { task.ContinueWith(cleanup, TaskContinuationOptions.ExecuteSynchronously); } catch { }
+            }
         }
-    }
-}
-'@
+        catch { }
+        foreach ($resource in @($Resources)) {
+            if ($resource) {
+                try { $resource.Dispose() } catch { }
+            }
         }
-        [TallyBackup.TaskCleanupHelper]::ObserveAndDispose($Task, $Resources)
         return $true
     }
     catch {

@@ -30,6 +30,46 @@ function Write-SyncResultFile {
     catch { }
 }
 
+function Read-GcsUploadFileBytes {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][long]$Offset,
+        [Parameter(Mandatory = $true)][long]$Count,
+        [Parameter(Mandatory = $true)][long]$ExpectedLength
+    )
+
+    # Read exactly the bytes declared in Content-Length. Streaming an unbounded
+    # FileStream can write past Content-Length when the file grows during the
+    # upload or when only one chunk of a larger file is being sent.
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $fileLength = [long]$stream.Length
+        if ($fileLength -ne $ExpectedLength) {
+            throw ('The source backup changed during upload: {0}' -f $FilePath)
+        }
+        if ($Count -le 0) {
+            return ,([byte[]]@())
+        }
+        if ($Offset -gt 0) {
+            [void]$stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+        }
+        $buffer = New-Object byte[] ([int]$Count)
+        $readTotal = 0
+        while ($readTotal -lt $buffer.Length) {
+            $read = $stream.Read($buffer, $readTotal, ($buffer.Length - $readTotal))
+            if ($read -le 0) {
+                throw ('The source backup changed during upload: {0}' -f $FilePath)
+            }
+            $readTotal += $read
+        }
+        return ,$buffer
+    }
+    finally {
+        if ($stream) { try { $stream.Dispose() } catch { } }
+    }
+}
+
 function Send-GcsFile {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
@@ -74,8 +114,8 @@ function Send-GcsFile {
                     $content.Headers.ContentLength = [long]0
                 }
                 else {
-                    $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-                    $content = [System.Net.Http.StreamContent]::new($fileStream)
+                    $fileBytes = Read-GcsUploadFileBytes -FilePath $FilePath -Offset 0 -Count $actualLength -ExpectedLength $actualLength
+                    $content = [System.Net.Http.ByteArrayContent]::new($fileBytes)
                     $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
                     $content.Headers.ContentLength = [long]$actualLength
                 }
@@ -102,6 +142,9 @@ function Send-GcsFile {
             if ($errorInfo.StatusCode -eq 401 -and $attempt -lt $script:MaxAttempts) {
                 $forceRefresh = $true
                 continue
+            }
+            if ($errorInfo.Message -match '(?i)source backup changed') {
+                throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
             }
             if ((Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) -and $attempt -lt $script:MaxAttempts) {
                 Start-Sleep -Seconds (Get-RetryDelaySeconds -Attempt $attempt -RetryAfter $errorInfo.RetryAfter)
@@ -207,11 +250,10 @@ function Send-GcsFile {
                 $rangeStart = $committedOffset
                 $rangeEnd = [Math]::Min(($Length - 1), ($rangeStart + $chunkSize - 1))
                 $chunkLength = [long]($rangeEnd - $rangeStart + 1)
-                $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-                [void]$fileStream.Seek($rangeStart, [System.IO.SeekOrigin]::Begin)
+                $chunkBytes = Read-GcsUploadFileBytes -FilePath $FilePath -Offset $rangeStart -Count $chunkLength -ExpectedLength $Length
                 $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, [Uri]$sessionUri)
                 [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $token")
-                $content = [System.Net.Http.StreamContent]::new($fileStream)
+                $content = [System.Net.Http.ByteArrayContent]::new($chunkBytes)
                 $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
                 $content.Headers.ContentLength = [long]$chunkLength
                 [void]$content.Headers.TryAddWithoutValidation('Content-Range', ('bytes {0}-{1}/{2}' -f $rangeStart, $rangeEnd, $Length))
@@ -297,6 +339,9 @@ function Send-GcsFile {
                     continue
                 }
             }
+            if ($errorInfo.Message -match '(?i)source backup changed') {
+                throw ('Upload of ''{0}'' failed (HTTP {1}): {2}' -f $ObjectName, $errorInfo.StatusCode, $errorInfo.Message)
+            }
             if (Test-TransientStatusCode -StatusCode $errorInfo.StatusCode) {
                 $failureCount++
                 if ($failureCount -lt $maxNoProgressAttempts) {
@@ -353,18 +398,19 @@ function New-GcsSmallUploadContext {
         $mediaUri = '{0}/b/{1}/o?uploadType=media&name={2}{3}' -f $script:GcsUploadBase, $encodedBucket, $encodedName, $precondition
         $fileStream = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
         $actualLength = [long]$fileStream.Length
+        $fileStream.Dispose()
+        $fileStream = $null
         $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, [Uri]$mediaUri)
         [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $Token")
         if ($actualLength -le 0) {
-            $fileStream.Dispose()
-            $fileStream = $null
             $emptyBytes = [byte[]]@()
             $content = [System.Net.Http.ByteArrayContent]::new($emptyBytes)
             $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
             $content.Headers.ContentLength = [long]0
         }
         else {
-            $content = [System.Net.Http.StreamContent]::new($fileStream)
+            $fileBytes = Read-GcsUploadFileBytes -FilePath $FilePath -Offset 0 -Count $actualLength -ExpectedLength $actualLength
+            $content = [System.Net.Http.ByteArrayContent]::new($fileBytes)
             $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/octet-stream')
             $content.Headers.ContentLength = [long]$actualLength
         }
@@ -389,6 +435,9 @@ function New-GcsSmallUploadContext {
         }
         elseif ($exception -is [System.UnauthorizedAccessException]) {
             $fatalMessage = ('Upload of ''{0}'' failed: access denied: {1}' -f $ObjectName, $FilePath)
+        }
+        elseif ($exception.Message -match '(?i)source backup changed') {
+            $fatalMessage = ('Upload of ''{0}'' failed: {1}' -f $ObjectName, $exception.Message)
         }
         if ($request) { try { $request.Dispose() } catch { } }
         if ($content) { try { $content.Dispose() } catch { } }
@@ -507,6 +556,7 @@ function Get-GcsLargeUploadBootstrapScript {
         'Write-LocalLogWarning',
         'Add-CloudLogBufferEntry',
         'Get-CloudLogEventName',
+        'Read-GcsUploadFileBytes',
         'Send-GcsFile'
     )
     $builder = New-Object System.Text.StringBuilder
@@ -751,7 +801,7 @@ function Remove-UploadedLocalBackupFiles {
     $failed = New-Object System.Collections.Generic.List[object]
 
     $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
-    foreach ($entry in @($Entries)) {
+    foreach ($entry in $Entries) {
         if ($null -eq $entry) { continue }
         $file = $null
         if ($entry.PSObject.Properties['File']) { $file = $entry.File }
@@ -814,28 +864,42 @@ function Remove-UploadedLocalBackupFiles {
             continue
         }
 
-        try {
-            # Delete permanently; System.IO.File.Delete never uses the Recycle
-            # Bin. Clear the read-only attribute first because .NET refuses to
-            # delete read-only files on Windows.
-            $deleteAttributes = [System.IO.File]::GetAttributes($path)
-            if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-                $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
-                [System.IO.File]::SetAttributes($path, $updatedAttributes)
+        $deleteSucceeded = $false
+        $lastDeleteError = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                # Delete permanently; System.IO.File.Delete never uses the Recycle
+                # Bin. Clear the read-only attribute first because .NET refuses to
+                # delete read-only files on Windows.
+                $deleteAttributes = [System.IO.File]::GetAttributes($path)
+                if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
+                    [System.IO.File]::SetAttributes($path, $updatedAttributes)
+                }
+                [System.IO.File]::Delete($path)
+                $lastDeleteError = $null
             }
-            [System.IO.File]::Delete($path)
+            catch {
+                $lastDeleteError = $_
+            }
+            if (-not (Test-Path -LiteralPath $path)) {
+                $deleteSucceeded = $true
+                break
+            }
+            # Tally or antivirus scanning can briefly hold a freshly written
+            # backup open; retry before reporting that it could not be deleted.
+            if ($attempt -lt 3) {
+                Start-Sleep -Milliseconds (150 * $attempt)
+            }
         }
-        catch {
+        if (-not $deleteSucceeded) {
+            $deleteReason = 'The file still exists after deletion.'
+            if ($null -ne $lastDeleteError) {
+                $deleteReason = [string]$lastDeleteError.Exception.Message
+            }
             [void]$failed.Add([pscustomobject]@{
                 Path   = $path
-                Reason = $_.Exception.Message
-            })
-            continue
-        }
-        if (Test-Path -LiteralPath $path) {
-            [void]$failed.Add([pscustomobject]@{
-                Path   = $path
-                Reason = 'The file still exists after deletion.'
+                Reason = $deleteReason
             })
             continue
         }
@@ -1219,8 +1283,8 @@ function Get-LocalMd5CacheHashCandidates {
         if ($entry.PSObject.Properties['FileName'] -and $entry.FileName) {
             $fileName = [string]$entry.FileName
         }
-        if ($folderPath -and $fileName) {
-            $baseObjectName = '{0}/{1}' -f $folderPath, $fileName
+        if ($fileName) {
+            $baseObjectName = Join-GcsObjectName -FolderPath $folderPath -FileName $fileName
         }
         [void]$candidates.Add([pscustomobject]@{
             RelativePath   = $relativePath
@@ -1549,11 +1613,8 @@ function Add-GcsExistingObjects {
     $encodedBucket = [Uri]::EscapeDataString($Bucket)
     $seenPrefixes = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::Ordinal)
     foreach ($prefixValue in $Prefixes) {
-        $prefix = ([string]$prefixValue).TrimEnd('/')
-        if (-not $prefix) {
-            continue
-        }
-        $prefixWithSlash = $prefix + '/'
+        $prefix = ([string]$prefixValue).Trim([char[]]@('/'))
+        $prefixWithSlash = if ($prefix) { $prefix + '/' } else { '' }
         if (-not $seenPrefixes.Add($prefixWithSlash)) {
             continue
         }
@@ -1565,6 +1626,10 @@ function Add-GcsExistingObjects {
                 throw ("Too many object listing pages under '{0}'." -f $prefixWithSlash)
             }
             $query = 'prefix={0}&fields={1}' -f [Uri]::EscapeDataString($prefixWithSlash), [Uri]::EscapeDataString('items(name,md5Hash,size),nextPageToken')
+            if (-not $prefix) {
+                # Bucket-root files: list only top-level objects, not every folder.
+                $query += '&delimiter=' + [Uri]::EscapeDataString('/')
+            }
             if ($pageToken) {
                 $query += '&pageToken={0}' -f [Uri]::EscapeDataString($pageToken)
             }
@@ -1624,7 +1689,7 @@ function New-GcsMirrorUploadPlan {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
         [Parameter(Mandatory = $true)][string]$JsonBase,
-        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
         [Parameter(Mandatory = $true)][string[]]$UploadFolders,
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null,
         [int]$HashCacheRevalidateDays = 30,
@@ -1694,7 +1759,7 @@ function New-GcsMirrorUploadPlan {
                     $hashNeeded = $true
                     break
                 }
-                if ($candidate.FolderPath -and $candidate.FileName) {
+                if ($candidate.FileName) {
                     $candidateFolderPath = [string]$candidate.FolderPath
                     $candidateLeaves = $null
                     if ($existingSortedLeafsByFolder.ContainsKey($candidateFolderPath)) {
@@ -1736,7 +1801,7 @@ function New-GcsMirrorUploadPlan {
             $relativePath = [string]$entry.RelativePath
         }
         $entryFolderPath = [string]$entry.FolderPath
-        $baseObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+        $baseObjectName = Join-GcsObjectName -FolderPath $entryFolderPath -FileName ([string]$entry.FileName)
         $hasBaseObject = $existing.ContainsKey($baseObjectName)
         $localHash = $null
         if ($hasBaseObject) {
@@ -1799,7 +1864,7 @@ function New-GcsMirrorUploadPlan {
         $versionSuffix = $VersionTimestamp
         while ($true) {
             $candidateName = Get-VersionedFileName -FileName $entry.FileName -VersionSuffix $versionSuffix
-            $candidateObjectName = '{0}/{1}' -f $entry.FolderPath, $candidateName
+            $candidateObjectName = Join-GcsObjectName -FolderPath ([string]$entry.FolderPath) -FileName $candidateName
             if (-not $existing.ContainsKey($candidateObjectName)) {
                 break
             }
@@ -1852,9 +1917,13 @@ function New-GcsMirrorUploadPlan {
 function Send-GcsUploadBatch {
     param(
         [Parameter(Mandatory = $true)][string]$Bucket,
-        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
         [AllowNull()][System.Collections.Generic.Dictionary[string,object]]$HashCache = $null
     )
+
+    if (-not $Entries -or $Entries.Count -eq 0) {
+        return 0
+    }
 
     $client = Get-GcsHttpClient
     $smallThreshold = [long]$script:SmallFileUploadThreshold
@@ -1863,7 +1932,7 @@ function Send-GcsUploadBatch {
     $smallItems = New-Object System.Collections.Generic.List[object]
     $largeItems = New-Object System.Collections.Generic.List[object]
     foreach ($entry in $Entries) {
-        $objectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+        $objectName = Join-GcsObjectName -FolderPath ([string]$entry.FolderPath) -FileName ([string]$entry.FileName)
         $relativePath = ''
         if ($entry.PSObject.Properties['RelativePath'] -and $entry.RelativePath) {
             $relativePath = [string]$entry.RelativePath

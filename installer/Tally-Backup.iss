@@ -55,16 +55,13 @@ Source: "..\assets\tray\tray-running.ico"; DestDir: "{app}\assets\tray"
 Source: "..\assets\fonts\NexaTextPro-Regular.ttf"; DestDir: "{app}\assets\fonts"
 Source: "..\assets\fonts\NexaTextPro-Bold.ttf"; DestDir: "{app}\assets\fonts"
 Source: "sync-tally-backups.config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "stop-tray.ps1"; DestDir: "{app}\installer"
-Source: "stop-tray.ps1"; DestDir: "{tmp}"; Flags: dontcopy
-Source: "startup-registration.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Icons]
-Name: "{userprograms}\Tally Backup"; Filename: "{win}\System32\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""{app}\Tally-Backup.ps1"" -Tray"; WorkingDir: "{app}"; IconFilename: "{app}\assets\tally-backup.ico"; Comment: "Start Tally Backup in the notification area"
-Name: "{userdesktop}\Tally Backup"; Filename: "{win}\System32\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""{app}\Tally-Backup.ps1"" -Tray"; WorkingDir: "{app}"; IconFilename: "{app}\assets\tally-backup.ico"; Comment: "Start Tally Backup in the notification area"; Tasks: desktopicon
+Name: "{userprograms}\Tally Backup"; Filename: "{win}\System32\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File ""{app}\Tally-Backup.ps1"" -Tray"; WorkingDir: "{app}"; IconFilename: "{app}\assets\tally-backup.ico"; Comment: "Start Tally Backup in the notification area"
+Name: "{userdesktop}\Tally Backup"; Filename: "{win}\System32\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File ""{app}\Tally-Backup.ps1"" -Tray"; WorkingDir: "{app}"; IconFilename: "{app}\assets\tally-backup.ico"; Comment: "Start Tally Backup in the notification area"; Tasks: desktopicon
 
 [Run]
-Filename: "{win}\System32\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""{app}\Tally-Backup.ps1"" -Tray"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runhidden; Check: ShouldOfferLaunch
+Filename: "{win}\System32\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File ""{app}\Tally-Backup.ps1"" -Tray"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runhidden; Check: ShouldOfferLaunch
 
 [Code]
 var
@@ -78,26 +75,140 @@ begin
   Result := ExpandConstant('{win}\System32\WindowsPowerShell\v1.0\powershell.exe');
 end;
 
-function RunPowerShellFile(const ScriptPath: String; var ResultCode: Integer): Boolean;
+function OpenMutexW(dwDesiredAccess: Cardinal; bInheritHandle: Boolean; lpName: String): Cardinal;
+  external 'OpenMutexW@kernel32.dll stdcall';
+function OpenEventW(dwDesiredAccess: Cardinal; bInheritHandle: Boolean; lpName: String): Cardinal;
+  external 'OpenEventW@kernel32.dll stdcall';
+function CreateEventW(lpEventAttributes: Cardinal; bManualReset: Boolean; bInitialState: Boolean; lpName: String): Cardinal;
+  external 'CreateEventW@kernel32.dll stdcall';
+function SetEvent(hEvent: Cardinal): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: Cardinal; dwMilliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(hObject: Cardinal): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function StopTrayProcess(var Stopped: Boolean): Boolean;
+var
+  MutexHandle, EventHandle, WaitResult: Cardinal;
 begin
-  Result := Exec(PowerShellExe, '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Stopped := False;
+  Result := True;
+  { Open the tray's single-instance mutex. If it is absent, no tray is running. }
+  MutexHandle := OpenMutexW($00100000, False, 'Local\LangharTallyBackupTray');
+  if MutexHandle = 0 then
+    Exit;
+
+  { Signal the same restart event the tray watches, then wait for the tray to exit. }
+  EventHandle := OpenEventW($0002, False, 'Local\LangharTallyBackupTrayRestart');
+  if EventHandle = 0 then
+    EventHandle := CreateEventW(0, False, False, 'Local\LangharTallyBackupTrayRestart');
+  if EventHandle <> 0 then
+  begin
+    SetEvent(EventHandle);
+    CloseHandle(EventHandle);
+  end;
+
+  WaitResult := WaitForSingleObject(MutexHandle, 15000);
+  CloseHandle(MutexHandle);
+  if (WaitResult = 0) or (WaitResult = $00000080) then
+  begin
+    Stopped := True;
+    Result := True;
+  end
+  else
+    Result := False;
 end;
 
-function RunPowerShellScript(const ScriptPath, ExtraArgs: String; var ResultCode: Integer): Boolean;
+function ExtractConfigPath(const Command: String): String;
 var
-  Args: String;
+  LoweredCommand, Rest: String;
+  Index, StartIndex, EndIndex: Integer;
 begin
-  Args := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '"';
-  if ExtraArgs <> '' then
-    Args := Args + ' ' + ExtraArgs;
-  Result := Exec(PowerShellExe, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+  LoweredCommand := LowerCase(Command);
+  Index := Pos('-configpath', LoweredCommand);
+  if Index = 0 then
+    Exit;
+  Rest := Copy(Command, Index + Length('-configpath'), Length(Command));
+  StartIndex := 1;
+  while (StartIndex <= Length(Rest)) and (Copy(Rest, StartIndex, 1) <= ' ') do
+    StartIndex := StartIndex + 1;
+  if StartIndex > Length(Rest) then
+    Exit;
+  if Copy(Rest, StartIndex, 1) = '"' then
+  begin
+    StartIndex := StartIndex + 1;
+    EndIndex := Pos('"', Copy(Rest, StartIndex, Length(Rest)));
+    if EndIndex = 0 then
+      Result := Copy(Rest, StartIndex, Length(Rest))
+    else
+      Result := Copy(Rest, StartIndex, EndIndex - 1);
+  end
+  else
+  begin
+    EndIndex := StartIndex;
+    while (EndIndex <= Length(Rest)) and (Copy(Rest, EndIndex, 1) > ' ') do
+      EndIndex := EndIndex + 1;
+    Result := Copy(Rest, StartIndex, EndIndex - StartIndex);
+  end;
+end;
+
+function QuoteArgument(const Value: String): String;
+begin
+  if Value = '' then
+    Result := '""'
+  else if (Pos(' ', Value) > 0) or (Pos('"', Value) > 0) or (Pos(#9, Value) > 0) then
+    Result := '"' + Value + '"'
+  else
+    Result := Value;
+end;
+
+function ResolveStartupConfigPath: String;
+var
+  ExistingValue, ExistingPath: String;
+begin
+  Result := ExpandConstant('{app}\sync-tally-backups.config.json');
+  ExistingValue := '';
+  if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LangharTallyBackup', ExistingValue) then
+  begin
+    ExistingPath := ExtractConfigPath(ExistingValue);
+    if ExistingPath <> '' then
+      Result := ExistingPath;
+  end;
+end;
+
+function ReadStartWithWindows(const ConfigPath: String): Boolean;
+var
+  ConfigText: AnsiString;
+  Rest: String;
+  Index: Integer;
+begin
+  Result := True;
+  if not FileExists(ConfigPath) then
+    Exit;
+  if not LoadStringFromFile(ConfigPath, ConfigText) then
+    Exit;
+  Rest := Utf8Decode(ConfigText);
+  Index := Pos('"StartWithWindows"', Rest);
+  if Index = 0 then
+    Exit;
+  Rest := Copy(Rest, Index + Length('"StartWithWindows"'), Length(Rest));
+  while (Length(Rest) > 0) and (Copy(Rest, 1, 1) <= ' ') do
+    Rest := Copy(Rest, 2, Length(Rest));
+  if (Length(Rest) > 0) and (Copy(Rest, 1, 1) = ':') then
+    Rest := Copy(Rest, 2, Length(Rest));
+  while (Length(Rest) > 0) and (Copy(Rest, 1, 1) <= ' ') do
+    Rest := Copy(Rest, 2, Length(Rest));
+  if Copy(LowerCase(Rest), 1, 5) = 'false' then
+    Result := False;
 end;
 
 function StartTray: Boolean;
 var
   ResultCode: Integer;
 begin
-  Result := Exec(PowerShellExe, '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + ExpandConstant('{app}\Tally-Backup.ps1') + '" -Tray', ExpandConstant('{app}'), SW_HIDE, ewNoWait, ResultCode);
+  Result := Exec(PowerShellExe, '-NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File "' + ExpandConstant('{app}\Tally-Backup.ps1') + '" -Tray', ExpandConstant('{app}'), SW_HIDE, ewNoWait, ResultCode);
 end;
 
 function ShouldOfferLaunch: Boolean;
@@ -235,87 +346,56 @@ end;
 
 procedure ApplyStartupRegistration;
 var
-  HelperPath: String;
-  ExtraArgs: String;
-  ResultCode: Integer;
+  ConfigPath, Command: String;
 begin
-  ExtractTemporaryFile('startup-registration.ps1');
-  HelperPath := ExpandConstant('{tmp}\startup-registration.ps1');
-  if FileExists(HelperPath) then
+  ConfigPath := ResolveStartupConfigPath;
+  if ReadStartWithWindows(ConfigPath) then
   begin
-    ExtraArgs := '-InstallDir "' + ExpandConstant('{app}') + '"';
-    RunPowerShellScript(HelperPath, ExtraArgs, ResultCode);
-  end;
-end;
-
-function GetFallbackStopTrayEncoded: String;
-begin
-  Result := '';
-  Result := Result + 'JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAiAFMAdABvAHAAIgAKACQAbQB1AHQAZQB4';
-  Result := Result + 'AE4AYQBtAGUAIAA9ACAAIgBMAG8AYwBhAGwAXABMAGEAbgBnAGgAYQByAFQAYQBsAGwAeQBCAGEAYwBrAHUAcABUAHIAYQB5ACIA';
-  Result := Result + 'CgAkAGUAdgBlAG4AdABOAGEAbQBlACAAPQAgACIATABvAGMAYQBsAFwATABhAG4AZwBoAGEAcgBUAGEAbABsAHkAQgBhAGMAawB1';
-  Result := Result + 'AHAAVAByAGEAeQBSAGUAcwB0AGEAcgB0ACIACgBmAHUAbgBjAHQAaQBvAG4AIABUAGUAcwB0AC0AVAByAGEAeQBPAHAAZQBuACAA';
-  Result := Result + 'ewAKACAAIAAkAG0AIAA9ACAAJABuAHUAbABsAAoAIAAgAHQAcgB5ACAAewAKACAAIAAgACAAJABtACAAPQAgAFsAUwB5AHMAdABl';
-  Result := Result + 'AG0ALgBUAGgAcgBlAGEAZABpAG4AZwAuAE0AdQB0AGUAeABdADoAOgBPAHAAZQBuAEUAeABpAHMAdABpAG4AZwAoACQAbQB1AHQA';
-  Result := Result + 'ZQB4AE4AYQBtAGUAKQAKACAAIAAgACAAcgBlAHQAdQByAG4AIAAkAHQAcgB1AGUACgAgACAAfQAKACAAIABjAGEAdABjAGgAIABb';
-  Result := Result + 'AFMAeQBzAHQAZQBtAC4AVABoAHIAZQBhAGQAaQBuAGcALgBXAGEAaQB0AEgAYQBuAGQAbABlAEMAYQBuAG4AbwB0AEIAZQBPAHAA';
-  Result := Result + 'ZQBuAGUAZABFAHgAYwBlAHAAdABpAG8AbgBdACAAewAgAHIAZQB0AHUAcgBuACAAJABmAGEAbABzAGUAIAB9AAoAIAAgAGMAYQB0';
-  Result := Result + 'AGMAaAAgAHsAIAByAGUAdAB1AHIAbgAgACQAdAByAHUAZQAgAH0ACgAgACAAZgBpAG4AYQBsAGwAeQAgAHsAIABpAGYAIAAoACQA';
-  Result := Result + 'bQApACAAewAgACQAbQAuAEQAaQBzAHAAbwBzAGUAKAApACAAfQAgAH0ACgB9AAoAaQBmACAAKAAtAG4AbwB0ACAAKABUAGUAcwB0';
-  Result := Result + 'AC0AVAByAGEAeQBPAHAAZQBuACkAKQAgAHsAIABlAHgAaQB0ACAAMAAgAH0ACgAkAHMAaQBnAG4AYQBsACAAPQAgACQAbgB1AGwA';
-  Result := Result + 'bAAKAHQAcgB5ACAAewAKACAAIAAkAGMAcgBlAGEAdABlAGQATgBlAHcAIAA9ACAAJABmAGEAbABzAGUACgAgACAAdAByAHkAIAB7';
-  Result := Result + 'ACAAJABzAGkAZwBuAGEAbAAgAD0AIABbAFMAeQBzAHQAZQBtAC4AVABoAHIAZQBhAGQAaQBuAGcALgBFAHYAZQBuAHQAVwBhAGkA';
-  Result := Result + 'dABIAGEAbgBkAGwAZQBdADoAOgBPAHAAZQBuAEUAeABpAHMAdABpAG4AZwAoACQAZQB2AGUAbgB0AE4AYQBtAGUAKQAgAH0ACgAg';
-  Result := Result + 'ACAAYwBhAHQAYwBoACAAewAgACQAcwBpAGcAbgBhAGwAIAA9ACAAWwBTAHkAcwB0AGUAbQAuAFQAaAByAGUAYQBkAGkAbgBnAC4A';
-  Result := Result + 'RQB2AGUAbgB0AFcAYQBpAHQASABhAG4AZABsAGUAXQA6ADoAbgBlAHcAKAAkAGYAYQBsAHMAZQAsACAAWwBTAHkAcwB0AGUAbQAu';
-  Result := Result + 'AFQAaAByAGUAYQBkAGkAbgBnAC4ARQB2AGUAbgB0AFIAZQBzAGUAdABNAG8AZABlAF0AOgA6AEEAdQB0AG8AUgBlAHMAZQB0ACwA';
-  Result := Result + 'IAAkAGUAdgBlAG4AdABOAGEAbQBlACwAIABbAHIAZQBmAF0AJABjAHIAZQBhAHQAZQBkAE4AZQB3ACkAIAB9AAoAIAAgAFsAdgBv';
-  Result := Result + 'AGkAZABdACQAcwBpAGcAbgBhAGwALgBTAGUAdAAoACkACgB9AAoAYwBhAHQAYwBoACAAewAgAH0ACgBmAGkAbgBhAGwAbAB5ACAA';
-  Result := Result + 'ewAgAGkAZgAgACgAJABzAGkAZwBuAGEAbAApACAAewAgACQAcwBpAGcAbgBhAGwALgBEAGkAcwBwAG8AcwBlACgAKQAgAH0AIAB9';
-  Result := Result + 'AAoAJABkAGUAYQBkAGwAaQBuAGUAIAA9ACAAKABHAGUAdAAtAEQAYQB0AGUAKQAuAEEAZABkAFMAZQBjAG8AbgBkAHMAKAAxADUA';
-  Result := Result + 'KQAKAHcAaABpAGwAZQAgACgAKABHAGUAdAAtAEQAYQB0AGUAKQAgAC0AbAB0ACAAJABkAGUAYQBkAGwAaQBuAGUAKQAgAHsACgAg';
-  Result := Result + 'ACAAaQBmACAAKAAtAG4AbwB0ACAAKABUAGUAcwB0AC0AVAByAGEAeQBPAHAAZQBuACkAKQAgAHsAIABlAHgAaQB0ACAAMQAwACAA';
-  Result := Result + 'fQAKACAAIABTAHQAYQByAHQALQBTAGwAZQBlAHAAIAAtAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzACAAMgAwADAACgB9AAoAaQBm';
-  Result := Result + 'ACAAKAAtAG4AbwB0ACAAKABUAGUAcwB0AC0AVAByAGEAeQBPAHAAZQBuACkAKQAgAHsAIABlAHgAaQB0ACAAMQAwACAAfQAKAGUA';
-  Result := Result + 'eABpAHQAIAAxAAoA';
-end;
-
-function StopTrayForUninstall(var ResultCode: Integer): Boolean;
-var
-  HelperPath: String;
-begin
-  HelperPath := ExpandConstant('{app}\installer\stop-tray.ps1');
-  if FileExists(HelperPath) then
-    Result := RunPowerShellScript(HelperPath, '', ResultCode)
+    Command := '"' + PowerShellExe + '" -NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File "' +
+      ExpandConstant('{app}\Tally-Backup.ps1') + '" -Tray -ConfigPath ' + QuoteArgument(ConfigPath);
+    RegWriteStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LangharTallyBackup', Command);
+  end
   else
-    Result := Exec(PowerShellExe, '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + GetFallbackStopTrayEncoded, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LangharTallyBackup');
+end;
+
+function StopTrayForUninstall(var Stopped: Boolean): Boolean;
+begin
+  Result := StopTrayProcess(Stopped);
+end;
+
+procedure WriteUpdateMarker(const Installed: Boolean; const ErrorText: String);
+var
+  MarkerPath, Version, Body: String;
+begin
+  try
+    MarkerPath := ExpandConstant('{app}\sync-tally-backups.update.json');
+    Version := ExpandConstant('{#AppVersion}');
+    Body := '{"Version":"' + Version + '","PreviousVersion":"","Installed":';
+    if Installed then
+      Body := Body + 'true'
+    else
+      Body := Body + 'false';
+    Body := Body + ',"ExitCode":0,"Error":"' + ErrorText + '","TimestampUtc":"' +
+      GetDateTimeString('yyyy-mm-dd"T"hh:nn:ss"Z"', '-', ':') + '"}';
+    SaveStringToFile(MarkerPath, Body, False);
+  except
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ResultCode: Integer;
-  HelperPath: String;
+  TrayStopped: Boolean;
 begin
   Result := '';
   NeedsRestart := False;
   TrayWasRunning := False;
-  if FileExists(ExpandConstant('{app}\Tally-Backup.ps1')) then
+  if not StopTrayProcess(TrayStopped) then
   begin
-    ExtractTemporaryFile('stop-tray.ps1');
-    HelperPath := ExpandConstant('{tmp}\stop-tray.ps1');
-    if not RunPowerShellFile(HelperPath, ResultCode) then
-    begin
-      Result := 'Could not run the helper that stops a running Tally Backup. Close Tally Backup from the notification area and run the installer again.';
-      Exit;
-    end;
-    if ResultCode = 10 then
-      TrayWasRunning := True
-    else if ResultCode <> 0 then
-    begin
-      Result := 'Tally Backup is still running. Right-click its icon in the notification area, choose Exit, then run the installer again.';
-      Exit;
-    end;
+    Result := 'Tally Backup is still running. Right-click its icon in the notification area, choose Exit, then run the installer again.';
+    Exit;
   end;
+  TrayWasRunning := TrayStopped;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -335,7 +415,10 @@ begin
     InstallCompleted := True;
     DeleteUpgradeBackup;
     if TrayWasRunning then
+    begin
+      WriteUpdateMarker(True, '');
       StartTray;
+    end;
   end;
 end;
 
@@ -345,16 +428,19 @@ begin
   begin
     RestoreUpgradeBackup;
     if TrayWasRunning then
+    begin
+      WriteUpdateMarker(False, 'The installer did not complete.');
       StartTray;
+    end;
   end;
 end;
 
 function InitializeUninstall: Boolean;
 var
-  ResultCode: Integer;
+  TrayStopped: Boolean;
 begin
   Result := True;
-  if not StopTrayForUninstall(ResultCode) or ((ResultCode <> 0) and (ResultCode <> 10)) then
+  if not StopTrayForUninstall(TrayStopped) then
   begin
     if not UninstallSilent then
       MsgBox('Tally Backup is still running. Right-click its icon in the notification area, choose Exit, then run the uninstaller again.', mbError, MB_OK);

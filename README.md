@@ -8,7 +8,11 @@ accounting backup folders to Google Cloud Storage.
   interval, pause, start with Windows, delete local files after upload).
 - **Sync engine** — mirrors the source folder structure into the bucket and
   uploads files under a timestamped version name; existing objects are never
-  overwritten. See the comment-based help at the top of
+  overwritten. An unchanged local snapshot re-checks Cloud Storage every 24
+  hours; enable **Check Cloud Storage before skipping unchanged backups** in
+  Settings (config `VerifyRemoteEverySync`), pass `-ForceRemoteVerify`, or use
+  **Run backup now** in the tray to verify immediately and re-upload objects
+  deleted from the bucket. See the comment-based help at the top of
   `Tally-Backup.ps1` for the full behaviour, Cloud Logging events and exit codes.
 - **Delete uploaded files from this PC** — optional cleanup (Settings →
   **Delete local backup files after they are uploaded**, config
@@ -101,6 +105,18 @@ when no tags exist. The GitHub Actions workflow
 `.github/workflows/build-installer.yml` passes the pushed `v*` tag to the build,
 uploads the installer as an artifact, and attaches it to the GitHub release.
 
+### Code signing (optional)
+
+Unsigned installers and PowerShell scripts can be quarantined by Windows
+Defender or SmartScreen as false positives. To sign release builds, add these
+repository secrets (Settings -> Secrets and variables -> Actions):
+
+- `WINDOWS_CODE_SIGN_PFX_BASE64` - base64 of a code-signing `.pfx` certificate
+- `WINDOWS_CODE_SIGN_PFX_PASSWORD` - its password
+
+When both are present, the workflow signs `Tally-Backup.ps1` before packaging
+and signs the built installer with SHA-256 and a DigiCert timestamp.
+
 ## Tests
 
 Pester tests for the helper functions in `Tally-Backup.ps1` (config, MD5 hash
@@ -118,8 +134,6 @@ Invoke-Pester -Path .\tests
 | `src/` | Modular PowerShell sources; concatenated by `tools/build.py` into `Tally-Backup.ps1`. |
 | `Tally-Backup.ps1` | Generated runtime script installed by the installer (tray app, sync engine and CLI). |
 | `installer/Tally-Backup.iss` | Inno Setup 6 installer script (app files, shortcut, stop/restart tray, uninstaller). |
-| `installer/stop-tray.ps1` | Helper the installer/uninstaller runs to stop a running tray gracefully. |
-| `installer/startup-registration.ps1` | Rewrites or removes the `LangharTallyBackup` Run entry from the saved config during install/upgrade. |
 | `installer/sync-tally-backups.config.json` | Default config template installed only when no config exists. |
 | `tools/build.py` | Builds/checks `Tally-Backup.ps1` from `src/`. |
 | `tools/build-installer.py` | Validates inputs and builds the Windows installer with Inno Setup. |

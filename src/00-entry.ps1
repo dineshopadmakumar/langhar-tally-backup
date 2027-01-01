@@ -38,6 +38,11 @@ Modes:
     files are permanently deleted after the upload completes (not moved to the Recycle
     Bin) and every file is verified present in Cloud Storage (uploaded in this run or
     matched by MD5 against an existing object).
+    By default an unchanged local snapshot is re-verified against Cloud Storage every
+    24 hours; pass -ForceRemoteVerify (or enable the VerifyRemoteEverySync config /
+    Settings checkbox) to check the bucket on every sync and upload any objects that
+    were removed outside the app. The tray's Run backup now action also forces this
+    verification.
     Files that change during sync, files outside the source folder and files that
     cannot be deleted are kept and reported; empty subfolders are left in place. When
     the option is on, an empty source folder is an unchanged result (exit code 3)
@@ -61,12 +66,13 @@ Installation (Windows installer)
 
 Tray examples:
   .\Tally-Backup.ps1
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
+  powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
 
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DryRun
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DeleteUploadedFiles
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -ForceRemoteVerify
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Latest' -CompanyName 'Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
@@ -187,6 +193,8 @@ param(
 
     [switch]$DeleteUploadedFiles,
 
+    [switch]$ForceRemoteVerify,
+
     [string]$LogPath = '',
 
     [string]$StatePath = '',
@@ -288,7 +296,7 @@ if (-not $isSyncMode -and -not $isTrayMode) {
     $syncParameterNames = @(
         'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
         'GcpProjectId', 'NoCloudLogging',
-        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
+        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'ForceRemoteVerify', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
     )
     foreach ($parameterName in $syncParameterNames) {
         if ($PSBoundParameters.ContainsKey($parameterName)) {
