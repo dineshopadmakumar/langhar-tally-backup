@@ -65,6 +65,7 @@ function Get-DefaultConfig {
         ShowNotifications   = $true
         AutoUpdate          = $true
         DeleteUploadedFiles = $false
+        VerifyRemoteEverySync = $false
     }
 }
 
@@ -198,6 +199,9 @@ function Read-ConfigFromPath {
         }
         if ($null -ne $loaded.DeleteUploadedFiles) {
             $config.DeleteUploadedFiles = [bool]$loaded.DeleteUploadedFiles
+        }
+        if ($null -ne $loaded.VerifyRemoteEverySync) {
+            $config.VerifyRemoteEverySync = [bool]$loaded.VerifyRemoteEverySync
         }
     }
     catch {

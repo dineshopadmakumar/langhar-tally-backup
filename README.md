@@ -8,7 +8,11 @@ accounting backup folders to Google Cloud Storage.
   interval, pause, start with Windows, delete local files after upload).
 - **Sync engine** — mirrors the source folder structure into the bucket and
   uploads files under a timestamped version name; existing objects are never
-  overwritten. See the comment-based help at the top of
+  overwritten. An unchanged local snapshot re-checks Cloud Storage every 24
+  hours; enable **Check Cloud Storage before skipping unchanged backups** in
+  Settings (config `VerifyRemoteEverySync`), pass `-ForceRemoteVerify`, or use
+  **Run backup now** in the tray to verify immediately and re-upload objects
+  deleted from the bucket. See the comment-based help at the top of
   `Tally-Backup.ps1` for the full behaviour, Cloud Logging events and exit codes.
 - **Delete uploaded files from this PC** — optional cleanup (Settings →
   **Delete local backup files after they are uploaded**, config

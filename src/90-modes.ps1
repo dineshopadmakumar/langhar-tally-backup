@@ -417,14 +417,15 @@ elseif ($isSyncMode) {
             # local snapshot skips listing the bucket on the fast path, so
             # objects removed outside the app would otherwise never be restored.
             $stateNeedsRemoteVerify = $true
-            if ($null -ne $stateVerifiedUtc) {
+            if (-not $ForceRemoteVerify -and $null -ne $stateVerifiedUtc) {
                 $verifyAge = [DateTime]::UtcNow - $stateVerifiedUtc
                 if ($verifyAge -ge [TimeSpan]::Zero -and $verifyAge -lt [TimeSpan]::FromHours([double]$script:RemoteVerifyIntervalHours)) {
                     $stateNeedsRemoteVerify = $false
                 }
             }
             if ($stateSnapshotMatches -and $stateNeedsRemoteVerify) {
-                Write-Log -Message ("Local backup files match the last uploaded snapshot, but the Cloud Storage listing is due for verification; confirming remote objects.") -Event 'sync_log' -Fields ([ordered]@{
+                $verifyReason = if ($ForceRemoteVerify) { 'remote verification was requested' } else { 'the Cloud Storage listing is due for verification' }
+                Write-Log -Message ("Local backup files match the last uploaded snapshot, but {0}; confirming remote objects." -f $verifyReason) -Event 'sync_log' -Fields ([ordered]@{
                     status      = 'verifying'
                     files_total = $files.Count
                     source      = $SourcePath
@@ -871,7 +872,7 @@ elseif ($isTrayMode) {
 
         $script:MenuItemRun = New-Object System.Windows.Forms.ToolStripMenuItem
         $script:MenuItemRun.Text = 'Run backup now'
-        $script:MenuItemRun.Add_Click({ Start-SyncRun })
+        $script:MenuItemRun.Add_Click({ Start-SyncRun -ForceRemoteVerify })
         [void]$script:Menu.Items.Add($script:MenuItemRun)
 
         $script:MenuItemCancel = New-Object System.Windows.Forms.ToolStripMenuItem

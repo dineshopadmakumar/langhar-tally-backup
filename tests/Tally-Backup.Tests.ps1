@@ -407,6 +407,7 @@ Describe 'Config read and write' {
         $config.SyncIntervalMinutes = 9999
         $config.StableMinutes = -5
         $config.DeleteUploadedFiles = $true
+        $config.VerifyRemoteEverySync = $true
         Save-Config -Config $config -Path $path
 
         $loaded = Read-ConfigFromPath -Path $path
@@ -415,7 +416,9 @@ Describe 'Config read and write' {
         $loaded.SyncIntervalMinutes | Should -Be 1440
         $loaded.StableMinutes | Should -Be 0
         $loaded.DeleteUploadedFiles | Should -Be $true
+        $loaded.VerifyRemoteEverySync | Should -Be $true
         (Get-DefaultConfig).DeleteUploadedFiles | Should -Be $false
+        (Get-DefaultConfig).VerifyRemoteEverySync | Should -Be $false
     }
 
     It 'preserves a corrupt config and falls back to defaults' {

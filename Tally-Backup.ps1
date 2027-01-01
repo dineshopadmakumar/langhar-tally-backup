@@ -38,6 +38,11 @@ Modes:
     files are permanently deleted after the upload completes (not moved to the Recycle
     Bin) and every file is verified present in Cloud Storage (uploaded in this run or
     matched by MD5 against an existing object).
+    By default an unchanged local snapshot is re-verified against Cloud Storage every
+    24 hours; pass -ForceRemoteVerify (or enable the VerifyRemoteEverySync config /
+    Settings checkbox) to check the bucket on every sync and upload any objects that
+    were removed outside the app. The tray's Run backup now action also forces this
+    verification.
     Files that change during sync, files outside the source folder and files that
     cannot be deleted are kept and reported; empty subfolders are left in place. When
     the option is on, an empty source folder is an unchanged result (exit code 3)
@@ -67,6 +72,7 @@ Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DryRun
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DeleteUploadedFiles
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -ForceRemoteVerify
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Latest' -CompanyName 'Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
@@ -187,6 +193,8 @@ param(
 
     [switch]$DeleteUploadedFiles,
 
+    [switch]$ForceRemoteVerify,
+
     [string]$LogPath = '',
 
     [string]$StatePath = '',
@@ -288,7 +296,7 @@ if (-not $isSyncMode -and -not $isTrayMode) {
     $syncParameterNames = @(
         'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
         'GcpProjectId', 'NoCloudLogging',
-        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
+        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'ForceRemoteVerify', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
     )
     foreach ($parameterName in $syncParameterNames) {
         if ($PSBoundParameters.ContainsKey($parameterName)) {
@@ -377,6 +385,7 @@ function Get-DefaultConfig {
         ShowNotifications   = $true
         AutoUpdate          = $true
         DeleteUploadedFiles = $false
+        VerifyRemoteEverySync = $false
     }
 }
 
@@ -510,6 +519,9 @@ function Read-ConfigFromPath {
         }
         if ($null -ne $loaded.DeleteUploadedFiles) {
             $config.DeleteUploadedFiles = [bool]$loaded.DeleteUploadedFiles
+        }
+        if ($null -ne $loaded.VerifyRemoteEverySync) {
+            $config.VerifyRemoteEverySync = [bool]$loaded.VerifyRemoteEverySync
         }
     }
     catch {
@@ -7390,6 +7402,18 @@ function Show-SettingsDialog {
         $rowDeleteUploaded.TabIndex = 5
         Add-CardRow -Card $cardBackup -Control $rowDeleteUploaded
 
+        $chkVerifyRemote = New-SettingsCheckBox -Palette $palette -Text 'Check Cloud Storage before skipping unchanged backups' -Checked ([bool]$Config.VerifyRemoteEverySync) -Margin ([System.Windows.Forms.Padding]::new(0, 4, 0, 0))
+        $chkVerifyRemote.TabIndex = 0
+        $ui.ChkVerifyRemote = $chkVerifyRemote
+
+        $lblVerifyRemoteHint = New-SettingsHintLabel -Palette $palette -Text 'Lists the bucket on every sync and re-uploads files that were deleted from Cloud Storage outside the app. When off, an unchanged backup checks the bucket every 24 hours.' -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $verifyRemoteStack = New-StackPanel -Palette $palette -Controls @($chkVerifyRemote, $lblVerifyRemoteHint)
+
+        $rowVerifyRemote = New-FieldRow -Palette $palette -LabelText 'Cloud verification' -Control $verifyRemoteStack
+        $rowVerifyRemote.Margin = [System.Windows.Forms.Padding]::new(0)
+        $rowVerifyRemote.TabIndex = 6
+        Add-CardRow -Card $cardBackup -Control $rowVerifyRemote
+
         $txtSource.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         $txtBucket.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         Add-CardRow -Card $bodyLayout -Control $cardBackup
@@ -7494,6 +7518,7 @@ function Show-SettingsDialog {
         $tips.SetToolTip($chkCloudLogging, 'Write each sync run to Google Cloud Logging under the "tally-backup" log. Requires the Logs Writer role (roles/logging.logWriter).')
         $tips.SetToolTip($txtGcpProjectId, 'Google Cloud project ID used for Cloud Logging. Leave blank to read it from the service account key or ADC quota project.')
         $tips.SetToolTip($chkDeleteUploaded, 'Permanently delete each local backup file after it is confirmed in Cloud Storage (not moved to the Recycle Bin). Folders are kept, and files that cannot be deleted stay on this PC.')
+        $tips.SetToolTip($chkVerifyRemote, 'List Cloud Storage on every sync so files removed from the bucket outside the app are uploaded again. When off, an unchanged backup verifies the bucket every 24 hours.')
 
         [void]$form.Controls.Add($bodyPanel)
         [void]$form.Controls.Add($headerPanel)
@@ -7677,6 +7702,7 @@ function Show-SettingsDialog {
                 ShowNotifications   = [bool]$currentUi.ChkNotify.Checked
                 AutoUpdate          = [bool]$currentUi.ChkAutoUpdate.Checked
                 DeleteUploadedFiles = [bool]$currentUi.ChkDeleteUploaded.Checked
+                VerifyRemoteEverySync = [bool]$currentUi.ChkVerifyRemote.Checked
             }
 
             try {
@@ -7989,6 +8015,8 @@ function Cancel-SyncRun {
 }
 
 function Start-SyncRun {
+    param([switch]$ForceRemoteVerify)
+
     if ($script:SyncProcess) {
         return
     }
@@ -8024,6 +8052,9 @@ function Start-SyncRun {
     }
     if ([bool]$script:Config.DeleteUploadedFiles) {
         $arguments += '-DeleteUploadedFiles'
+    }
+    if ($ForceRemoteVerify -or [bool]$script:Config.VerifyRemoteEverySync) {
+        $arguments += '-ForceRemoteVerify'
     }
     $arguments += @(
         '-StableMinutes', [string][int]$script:Config.StableMinutes,
@@ -8324,7 +8355,7 @@ function Open-SettingsFromTray {
     $script:LastNotifiedFailure = $null
     $script:NextRunAt = (Get-Date).AddMinutes((Get-SyncIntervalMinutes))
     if ($result.RunNow) {
-        Start-SyncRun
+        Start-SyncRun -ForceRemoteVerify
     }
     Update-TrayUi
 }
@@ -8834,14 +8865,15 @@ elseif ($isSyncMode) {
             # local snapshot skips listing the bucket on the fast path, so
             # objects removed outside the app would otherwise never be restored.
             $stateNeedsRemoteVerify = $true
-            if ($null -ne $stateVerifiedUtc) {
+            if (-not $ForceRemoteVerify -and $null -ne $stateVerifiedUtc) {
                 $verifyAge = [DateTime]::UtcNow - $stateVerifiedUtc
                 if ($verifyAge -ge [TimeSpan]::Zero -and $verifyAge -lt [TimeSpan]::FromHours([double]$script:RemoteVerifyIntervalHours)) {
                     $stateNeedsRemoteVerify = $false
                 }
             }
             if ($stateSnapshotMatches -and $stateNeedsRemoteVerify) {
-                Write-Log -Message ("Local backup files match the last uploaded snapshot, but the Cloud Storage listing is due for verification; confirming remote objects.") -Event 'sync_log' -Fields ([ordered]@{
+                $verifyReason = if ($ForceRemoteVerify) { 'remote verification was requested' } else { 'the Cloud Storage listing is due for verification' }
+                Write-Log -Message ("Local backup files match the last uploaded snapshot, but {0}; confirming remote objects." -f $verifyReason) -Event 'sync_log' -Fields ([ordered]@{
                     status      = 'verifying'
                     files_total = $files.Count
                     source      = $SourcePath
@@ -9288,7 +9320,7 @@ elseif ($isTrayMode) {
 
         $script:MenuItemRun = New-Object System.Windows.Forms.ToolStripMenuItem
         $script:MenuItemRun.Text = 'Run backup now'
-        $script:MenuItemRun.Add_Click({ Start-SyncRun })
+        $script:MenuItemRun.Add_Click({ Start-SyncRun -ForceRemoteVerify })
         [void]$script:Menu.Items.Add($script:MenuItemRun)
 
         $script:MenuItemCancel = New-Object System.Windows.Forms.ToolStripMenuItem
