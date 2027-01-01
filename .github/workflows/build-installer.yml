@@ -1,4 +1,5 @@
 name: Build Windows installer
+run-name: Installer ${{ github.ref_name }}
 
 on:
   push:
