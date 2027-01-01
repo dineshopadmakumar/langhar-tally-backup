@@ -15,9 +15,15 @@ Modes:
   Tray (default, -Tray)
     Shows the notification-area icon and settings dialog, runs scheduled syncs, shows
     failure notifications, tails the log, and manages startup registration. The menu
-    and tooltip show the app version. First-run Setup opens only when the installation
-    is unconfigured: missing credentials on a configured install show an error state
-    instead of blocking on Setup. A running sync can be cancelled from the menu, and a
+    and tooltip show the app version. While installed, the tray checks the GitHub
+    releases of dineshopadmakumar/langhar-tally-backup every 6 hours; when a newer
+    release with a Tally-Backup-Setup-<version>.exe asset exists, it downloads the
+    installer, waits for running syncs to finish, closes the tray, runs the installer
+    silently and restarts the tray. The tray menu has Check for updates... /
+    Update to vX... for manual checks, and Settings has an 'Install new releases
+    automatically' toggle (config AutoUpdate, default true). First-run Setup opens
+    only when the installation is unconfigured: missing credentials on a configured
+    install show an error state instead of blocking on Setup. A running sync can be cancelled from the menu, and a
     sync child that exceeds the 240-minute watchdog is terminated and reported as an
     error. A pending run (files still changing) is retried within two minutes instead
     of waiting the full sync interval.
@@ -28,6 +34,14 @@ Modes:
     (for example FY 26-27/TDBK1800_100000-20261231-223500.001). Existing objects
     are never overwritten: files whose content (MD5) already exists in the bucket
     are skipped. No timestamped snapshot folders or completion markers are created.
+    With -DeleteUploadedFiles (or config DeleteUploadedFiles, off by default), local
+    files are permanently deleted after the upload completes (not moved to the Recycle
+    Bin) and every file is verified present in Cloud Storage (uploaded in this run or
+    matched by MD5 against an existing object).
+    Files that change during sync, files outside the source folder and files that
+    cannot be deleted are kept and reported; empty subfolders are left in place. When
+    the option is on, an empty source folder is an unchanged result (exit code 3)
+    instead of an error, so the app keeps running after cleanup.
     Sync mode is also selected automatically when sync parameters are supplied
     without -Tray. When -ResultPath is
     supplied, a JSON result (Status, Message, SnapshotUri, FileCount, CompanyName,
@@ -37,9 +51,11 @@ Modes:
 
 Installation (Windows installer)
   Run Tally-Backup-Setup-<version>.exe (built with tools/build-installer.py from
-  installer/Tally-Backup.iss). The installer stops a running tray, installs the app
-  files, creates the Start Menu shortcut, and starts the tray again. Uninstall it from
-  Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
+  installer/Tally-Backup.iss; published on GitHub releases by pushing a v<version>
+  tag matching $script:AppVersion). The installer stops a running tray, installs the
+  app files, creates the Start Menu shortcut, and starts the tray again. Installed
+  copies update themselves from the latest GitHub release unless AutoUpdate is off.
+  Uninstall it from Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
   HKCU Run value "LangharTallyBackup", and asks whether to delete settings, logs and
   sync state. Backup folders on disk and objects in Cloud Storage are never touched.
 
@@ -50,6 +66,7 @@ Tray examples:
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DryRun
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DeleteUploadedFiles
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Latest' -CompanyName 'Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
@@ -75,7 +92,11 @@ sync-tally-backups.state.json. Local MD5 hashes use
 sync-tally-backups.hashcache.json next to the state file (override with
 -HashCachePath). New configs default StartWithWindows to true, matching the installer's
 fresh-install setup; clear the option in Settings to disable Windows startup.
-The sync never deletes local backup files.
+The sync never deletes local backup files unless DeleteUploadedFiles is enabled in
+Settings (or -DeleteUploadedFiles is passed on the command line). Files are deleted
+only after a successful upload and after each file is confirmed in Cloud Storage
+(uploaded in this run or matched by MD5 against an existing object). Deletion is
+permanent (the Recycle Bin is not used). Folders are left in place.
 
 Bucket layout inside the bucket (default gs://langhar-tally-backup):
   <backup-folder>/<name>-<yyyyMMdd-HHmmss>.<ext>  (every uploaded file gets the
@@ -162,6 +183,8 @@ param(
     [int]$StableMinutes = 5,
 
     [switch]$DryRun,
+
+    [switch]$DeleteUploadedFiles,
 
     [string]$LogPath = '',
 
@@ -251,7 +274,7 @@ $script:MetadataHttpClient = $null
 $script:MetadataProbeContext = $null
 $script:CredentialStatusCache = $null
 $script:CredentialStatusCacheSeconds = 60
-$script:AppVersion = '1.0.0'
+$script:AppVersion = '0.1.1'
 $script:TrayMutexName = 'Local\LangharTallyBackupTray'
 $script:TrayRestartEventName = 'Local\LangharTallyBackupTrayRestart'
 $script:SyncMutexNames = @('Global\LangharTallyBackupSync', 'Local\LangharTallyBackupSync')
@@ -264,7 +287,7 @@ if (-not $isSyncMode -and -not $isTrayMode) {
     $syncParameterNames = @(
         'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
         'GcpProjectId', 'NoCloudLogging',
-        'StableMinutes', 'DryRun', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
+        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
     )
     foreach ($parameterName in $syncParameterNames) {
         if ($PSBoundParameters.ContainsKey($parameterName)) {

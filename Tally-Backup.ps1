@@ -15,9 +15,15 @@ Modes:
   Tray (default, -Tray)
     Shows the notification-area icon and settings dialog, runs scheduled syncs, shows
     failure notifications, tails the log, and manages startup registration. The menu
-    and tooltip show the app version. First-run Setup opens only when the installation
-    is unconfigured: missing credentials on a configured install show an error state
-    instead of blocking on Setup. A running sync can be cancelled from the menu, and a
+    and tooltip show the app version. While installed, the tray checks the GitHub
+    releases of dineshopadmakumar/langhar-tally-backup every 6 hours; when a newer
+    release with a Tally-Backup-Setup-<version>.exe asset exists, it downloads the
+    installer, waits for running syncs to finish, closes the tray, runs the installer
+    silently and restarts the tray. The tray menu has Check for updates... /
+    Update to vX... for manual checks, and Settings has an 'Install new releases
+    automatically' toggle (config AutoUpdate, default true). First-run Setup opens
+    only when the installation is unconfigured: missing credentials on a configured
+    install show an error state instead of blocking on Setup. A running sync can be cancelled from the menu, and a
     sync child that exceeds the 240-minute watchdog is terminated and reported as an
     error. A pending run (files still changing) is retried within two minutes instead
     of waiting the full sync interval.
@@ -28,6 +34,14 @@ Modes:
     (for example FY 26-27/TDBK1800_100000-20261231-223500.001). Existing objects
     are never overwritten: files whose content (MD5) already exists in the bucket
     are skipped. No timestamped snapshot folders or completion markers are created.
+    With -DeleteUploadedFiles (or config DeleteUploadedFiles, off by default), local
+    files are permanently deleted after the upload completes (not moved to the Recycle
+    Bin) and every file is verified present in Cloud Storage (uploaded in this run or
+    matched by MD5 against an existing object).
+    Files that change during sync, files outside the source folder and files that
+    cannot be deleted are kept and reported; empty subfolders are left in place. When
+    the option is on, an empty source folder is an unchanged result (exit code 3)
+    instead of an error, so the app keeps running after cleanup.
     Sync mode is also selected automatically when sync parameters are supplied
     without -Tray. When -ResultPath is
     supplied, a JSON result (Status, Message, SnapshotUri, FileCount, CompanyName,
@@ -37,9 +51,11 @@ Modes:
 
 Installation (Windows installer)
   Run Tally-Backup-Setup-<version>.exe (built with tools/build-installer.py from
-  installer/Tally-Backup.iss). The installer stops a running tray, installs the app
-  files, creates the Start Menu shortcut, and starts the tray again. Uninstall it from
-  Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
+  installer/Tally-Backup.iss; published on GitHub releases by pushing a v<version>
+  tag matching $script:AppVersion). The installer stops a running tray, installs the
+  app files, creates the Start Menu shortcut, and starts the tray again. Installed
+  copies update themselves from the latest GitHub release unless AutoUpdate is off.
+  Uninstall it from Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
   HKCU Run value "LangharTallyBackup", and asks whether to delete settings, logs and
   sync state. Backup folders on disk and objects in Cloud Storage are never touched.
 
@@ -50,6 +66,7 @@ Tray examples:
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DryRun
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DeleteUploadedFiles
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Latest' -CompanyName 'Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
@@ -75,7 +92,11 @@ sync-tally-backups.state.json. Local MD5 hashes use
 sync-tally-backups.hashcache.json next to the state file (override with
 -HashCachePath). New configs default StartWithWindows to true, matching the installer's
 fresh-install setup; clear the option in Settings to disable Windows startup.
-The sync never deletes local backup files.
+The sync never deletes local backup files unless DeleteUploadedFiles is enabled in
+Settings (or -DeleteUploadedFiles is passed on the command line). Files are deleted
+only after a successful upload and after each file is confirmed in Cloud Storage
+(uploaded in this run or matched by MD5 against an existing object). Deletion is
+permanent (the Recycle Bin is not used). Folders are left in place.
 
 Bucket layout inside the bucket (default gs://langhar-tally-backup):
   <backup-folder>/<name>-<yyyyMMdd-HHmmss>.<ext>  (every uploaded file gets the
@@ -162,6 +183,8 @@ param(
     [int]$StableMinutes = 5,
 
     [switch]$DryRun,
+
+    [switch]$DeleteUploadedFiles,
 
     [string]$LogPath = '',
 
@@ -251,7 +274,7 @@ $script:MetadataHttpClient = $null
 $script:MetadataProbeContext = $null
 $script:CredentialStatusCache = $null
 $script:CredentialStatusCacheSeconds = 60
-$script:AppVersion = '1.0.0'
+$script:AppVersion = '0.1.1'
 $script:TrayMutexName = 'Local\LangharTallyBackupTray'
 $script:TrayRestartEventName = 'Local\LangharTallyBackupTrayRestart'
 $script:SyncMutexNames = @('Global\LangharTallyBackupSync', 'Local\LangharTallyBackupSync')
@@ -264,7 +287,7 @@ if (-not $isSyncMode -and -not $isTrayMode) {
     $syncParameterNames = @(
         'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
         'GcpProjectId', 'NoCloudLogging',
-        'StableMinutes', 'DryRun', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
+        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
     )
     foreach ($parameterName in $syncParameterNames) {
         if ($PSBoundParameters.ContainsKey($parameterName)) {
@@ -351,6 +374,8 @@ function Get-DefaultConfig {
         SyncIntervalMinutes = 15
         StartWithWindows    = $true
         ShowNotifications   = $true
+        AutoUpdate          = $true
+        DeleteUploadedFiles = $false
     }
 }
 
@@ -478,6 +503,12 @@ function Read-ConfigFromPath {
         }
         if ($null -ne $loaded.ShowNotifications) {
             $config.ShowNotifications = [bool]$loaded.ShowNotifications
+        }
+        if ($null -ne $loaded.AutoUpdate) {
+            $config.AutoUpdate = [bool]$loaded.AutoUpdate
+        }
+        if ($null -ne $loaded.DeleteUploadedFiles) {
+            $config.DeleteUploadedFiles = [bool]$loaded.DeleteUploadedFiles
         }
     }
     catch {
@@ -3222,6 +3253,119 @@ function Test-BackupFileIdentityEqual {
     }
 }
 
+function Remove-UploadedLocalBackupFiles {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
+        [Parameter(Mandatory = $true)][string]$SourcePath
+    )
+
+    $deletedCount = 0
+    $skippedCount = 0
+    $deletedBytes = [long]0
+    $failed = New-Object System.Collections.Generic.List[object]
+
+    $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        $file = $null
+        if ($entry.PSObject.Properties['File']) { $file = $entry.File }
+        if ($null -eq $file) { continue }
+        $path = [string]$file.FullName
+        if (-not $path) { continue }
+
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $skippedCount++
+            continue
+        }
+
+        # Never delete outside the configured backup folder, even if an entry
+        # was tampered with or the path was replaced by a link.
+        $isWithinSource = $false
+        try {
+            $isWithinSource = Test-PathIsWithin -Path $path -ParentPath $sourceRoot
+        }
+        catch {
+            $isWithinSource = $false
+        }
+        if (-not $isWithinSource) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file is outside the backup source folder.'
+            })
+            continue
+        }
+
+        $expectedIdentity = $null
+        $currentIdentity = $null
+        try {
+            $attributes = [System.IO.File]::GetAttributes($path)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                [void]$failed.Add([pscustomobject]@{
+                    Path   = $path
+                    Reason = 'The file is a symbolic link or reparse point.'
+                })
+                continue
+            }
+            $expectedIdentity = [pscustomobject]@{
+                Length            = [long]$file.Length
+                LastWriteUtcTicks = [long]$file.LastWriteTimeUtc.Ticks
+                CreationUtcTicks  = [long]$file.CreationTimeUtc.Ticks
+            }
+            $currentIdentity = Get-BackupFileIdentity -Path $path
+        }
+        catch {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = $_.Exception.Message
+            })
+            continue
+        }
+        if (-not (Test-BackupFileIdentityEqual -First $expectedIdentity -Second $currentIdentity)) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file changed after it was uploaded.'
+            })
+            continue
+        }
+
+        try {
+            # Delete permanently; System.IO.File.Delete never uses the Recycle
+            # Bin. Clear the read-only attribute first because .NET refuses to
+            # delete read-only files on Windows.
+            $deleteAttributes = [System.IO.File]::GetAttributes($path)
+            if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
+                [System.IO.File]::SetAttributes($path, $updatedAttributes)
+            }
+            [System.IO.File]::Delete($path)
+        }
+        catch {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = $_.Exception.Message
+            })
+            continue
+        }
+        if (Test-Path -LiteralPath $path) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file still exists after deletion.'
+            })
+            continue
+        }
+        $deletedCount++
+        $deletedBytes += [long]$expectedIdentity.Length
+    }
+
+    return [pscustomobject]@{
+        DeletedCount = $deletedCount
+        DeletedBytes = $deletedBytes
+        SkippedCount = $skippedCount
+        FailedCount  = $failed.Count
+        Failed       = @($failed.ToArray())
+    }
+}
+
 function Get-Md5HexFromBase64 {
     param([AllowEmptyString()][string]$Base64 = '')
 
@@ -5270,6 +5414,978 @@ function Get-CloudLogFlushWorkerScript {
     [void]$builder.AppendLine('}')
     return $builder.ToString()
 }
+# ===== src/45-update.ps1 =====
+
+# Update checking and automatic installation from GitHub releases.
+
+$script:UpdateRepo = 'dineshopadmakumar/langhar-tally-backup'
+$script:UpdateMarkerFileName = 'sync-tally-backups.update.json'
+$script:UpdateCheckIntervalHours = 6
+$script:UpdateFirstCheckDelaySeconds = 20
+$script:UpdateRetryDelayMinutes = 60
+$script:UpdateCheckTimeoutSeconds = 20
+$script:UpdateDownloadTimeoutMinutes = 10
+$script:UpdateMaxInstallerBytes = [long](200 * 1024 * 1024)
+$script:UpdateCheckContext = $null
+$script:UpdateDownloadContext = $null
+$script:UpdateAvailable = $null
+$script:UpdateAvailableVersion = ''
+$script:PendingUpdateInstall = $null
+$script:UpdateState = 'idle'
+$script:UpdateStateMessage = ''
+$script:UpdatingVersion = ''
+$script:LastUpdateCheckAt = $null
+$script:NextUpdateCheckAt = $null
+$script:LastUpdateError = ''
+$script:NotifiedUpdateVersion = ''
+$script:DeclinedUpdateVersion = ''
+
+function Test-AppVersionString {
+    param([AllowEmptyString()][string]$Version = '')
+
+    $text = ([string]$Version).Trim()
+    if (-not $text) {
+        return $false
+    }
+    return ($text -match '^v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?$')
+}
+
+function ConvertTo-AppVersionParts {
+    param([AllowEmptyString()][string]$Version = '')
+
+    $text = ([string]$Version).Trim()
+    if ($text.StartsWith('v', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $text = $text.Substring(1)
+    }
+    $plusIndex = $text.IndexOf('+')
+    if ($plusIndex -ge 0) {
+        $text = $text.Substring(0, $plusIndex)
+    }
+    $prerelease = ''
+    $dashIndex = $text.IndexOf('-')
+    if ($dashIndex -ge 0) {
+        $prerelease = $text.Substring($dashIndex + 1)
+        $text = $text.Substring(0, $dashIndex)
+    }
+    $numbers = @(0, 0, 0)
+    $chunks = @($text.Split('.'))
+    for ($index = 0; $index -lt 3 -and $index -lt $chunks.Count; $index++) {
+        $parsed = 0
+        if ([int]::TryParse([string]$chunks[$index], [ref]$parsed)) {
+            $numbers[$index] = $parsed
+        }
+    }
+    return [pscustomobject]@{
+        Numbers    = $numbers
+        Prerelease = $prerelease
+    }
+}
+
+function Compare-AppVersion {
+    param(
+        [AllowEmptyString()][string]$Left = '',
+        [AllowEmptyString()][string]$Right = ''
+    )
+
+    $leftParts = ConvertTo-AppVersionParts -Version $Left
+    $rightParts = ConvertTo-AppVersionParts -Version $Right
+    for ($index = 0; $index -lt 3; $index++) {
+        if ($leftParts.Numbers[$index] -lt $rightParts.Numbers[$index]) { return -1 }
+        if ($leftParts.Numbers[$index] -gt $rightParts.Numbers[$index]) { return 1 }
+    }
+    # A release version is newer than a prerelease of the same number.
+    if (-not $leftParts.Prerelease -and -not $rightParts.Prerelease) { return 0 }
+    if (-not $leftParts.Prerelease) { return 1 }
+    if (-not $rightParts.Prerelease) { return -1 }
+    return [string]::Compare($leftParts.Prerelease, $rightParts.Prerelease, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-AppUpdateAvailable {
+    param(
+        [AllowEmptyString()][string]$CurrentVersion = '',
+        [AllowEmptyString()][string]$LatestVersion = ''
+    )
+
+    if (-not (Test-AppVersionString -Version $CurrentVersion)) {
+        return $false
+    }
+    if (-not (Test-AppVersionString -Version $LatestVersion)) {
+        return $false
+    }
+    return ((Compare-AppVersion -Left $LatestVersion -Right $CurrentVersion) -gt 0)
+}
+
+function Get-GitHubLatestReleaseUri {
+    return ('https://api.github.com/repos/{0}/releases/latest' -f $script:UpdateRepo)
+}
+
+function ConvertTo-UpdateInfoFromRelease {
+    param($Release)
+
+    if ($null -eq $Release) {
+        return $null
+    }
+    $tagName = ''
+    if (Test-HasProperty -InputObject $Release -Name 'tag_name') {
+        $tagName = ([string]$Release.tag_name).Trim()
+    }
+    if (-not $tagName) {
+        return $null
+    }
+    $version = $tagName
+    if ($version.StartsWith('v', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $version = $version.Substring(1)
+    }
+    if (-not (Test-AppVersionString -Version $version)) {
+        return $null
+    }
+
+    $expectedAssetName = 'Tally-Backup-Setup-{0}.exe' -f $version
+    $selectedAsset = $null
+    if (Test-HasProperty -InputObject $Release -Name 'assets') {
+        foreach ($asset in @($Release.assets)) {
+            if ($null -eq $asset) {
+                continue
+            }
+            $assetName = ''
+            if (Test-HasProperty -InputObject $asset -Name 'name') {
+                $assetName = [string]$asset.name
+            }
+            if ($assetName -ieq $expectedAssetName) {
+                $selectedAsset = $asset
+                break
+            }
+        }
+    }
+    if ($null -eq $selectedAsset) {
+        return $null
+    }
+
+    $downloadUrl = ''
+    if (Test-HasProperty -InputObject $selectedAsset -Name 'browser_download_url') {
+        $downloadUrl = ([string]$selectedAsset.browser_download_url).Trim()
+    }
+    if ($downloadUrl -notmatch '^https://github\.com/[^/\s]+/[^/\s]+/releases/download/[^/\s]+/[^/\s]+$') {
+        return $null
+    }
+    $digest = ''
+    if (Test-HasProperty -InputObject $selectedAsset -Name 'digest') {
+        $digest = ([string]$selectedAsset.digest).Trim()
+    }
+    $size = [long]0
+    if (Test-HasProperty -InputObject $selectedAsset -Name 'size') {
+        try { $size = [long]$selectedAsset.size } catch { $size = [long]0 }
+    }
+    $releaseUrl = ''
+    if (Test-HasProperty -InputObject $Release -Name 'html_url') {
+        $releaseUrl = ([string]$Release.html_url).Trim()
+    }
+    return [pscustomobject]@{
+        Version     = $version
+        TagName     = $tagName
+        AssetName   = $expectedAssetName
+        DownloadUrl = $downloadUrl
+        Digest      = $digest
+        Size        = $size
+        ReleaseUrl  = $releaseUrl
+    }
+}
+
+function Get-BytesSha256Hex {
+    param([AllowNull()][byte[]]$Bytes = $null)
+
+    if ($null -eq $Bytes) {
+        return ''
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($Bytes)
+    }
+    finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+}
+
+function Test-UpdateDigestMatch {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes,
+        [AllowEmptyString()][string]$Digest = ''
+    )
+
+    $digestText = ([string]$Digest).Trim()
+    if (-not $digestText) {
+        # Releases uploaded without a digest cannot be verified; TLS still protects the download.
+        return $true
+    }
+    if ($digestText -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+        return $false
+    }
+    $expected = $Matches[1].ToLowerInvariant()
+    $actual = Get-BytesSha256Hex -Bytes $Bytes
+    return ($actual -ceq $expected)
+}
+
+function Test-TallyBackupInstalled {
+    if (-not $env:LOCALAPPDATA) {
+        return $false
+    }
+    try {
+        $installRoot = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'Tally Backup'))
+        $appDir = [System.IO.Path]::GetFullPath([string]$script:AppDir)
+    }
+    catch {
+        return $false
+    }
+    $installRoot = $installRoot.TrimEnd([char[]]@('\', '/'))
+    $appDir = $appDir.TrimEnd([char[]]@('\', '/'))
+    return $appDir.Equals($installRoot, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function New-UpdateHttpClient {
+    param([double]$TimeoutMinutes = 10)
+
+    if (-not ('System.Net.Http.HttpClient' -as [type])) {
+        Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+    }
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
+    $client.Timeout = [TimeSpan]::FromMinutes([Math]::Max(0.5, $TimeoutMinutes))
+    [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', ('Tally-Backup/' + $script:AppVersion))
+    return $client
+}
+
+function Show-UpdateNotification {
+    param(
+        [Parameter(Mandatory = $true)][string]$Title,
+        [Parameter(Mandatory = $true)][string]$Message,
+        [switch]$IsError
+    )
+
+    if (-not $script:Config -or -not $script:Config.ShowNotifications) {
+        return
+    }
+    if (-not $script:NotifyIcon) {
+        return
+    }
+    $bodyText = ([string]$Message).Trim()
+    if ($bodyText.Length -gt 255) {
+        $bodyText = $bodyText.Substring(0, 252) + '...'
+    }
+    $icon = [System.Windows.Forms.ToolTipIcon]::Info
+    if ($IsError) {
+        $icon = [System.Windows.Forms.ToolTipIcon]::Error
+    }
+    $script:NotifyIcon.ShowBalloonTip(6000, $Title, $bodyText, $icon)
+}
+
+function Start-UpdateCheck {
+    param([switch]$Manual)
+
+    if ($null -ne $script:UpdateCheckContext -or $null -ne $script:UpdateDownloadContext) {
+        return $false
+    }
+    if ($script:UpdateState -eq 'applying') {
+        return $false
+    }
+
+    $client = $null
+    $request = $null
+    $cts = $null
+    try {
+        $client = New-UpdateHttpClient -TimeoutMinutes 1
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, [Uri](Get-GitHubLatestReleaseUri))
+        [void]$request.Headers.TryAddWithoutValidation('Accept', 'application/vnd.github+json')
+        [void]$request.Headers.TryAddWithoutValidation('X-GitHub-Api-Version', '2022-11-28')
+        $cts = New-Object System.Threading.CancellationTokenSource
+        $cts.CancelAfter([TimeSpan]::FromSeconds([int]$script:UpdateCheckTimeoutSeconds))
+        $task = $client.SendAsync($request, $cts.Token)
+        $script:UpdateCheckContext = [pscustomobject]@{
+            Task      = $task
+            Request   = $request
+            Cts       = $cts
+            Client    = $client
+            Manual    = [bool]$Manual
+            StartedAt = Get-Date
+        }
+        $script:UpdateState = 'checking'
+        $script:UpdateStateMessage = 'Checking for updates...'
+        $script:LastUpdateError = ''
+        Update-TrayUi
+        return $true
+    }
+    catch {
+        if ($request) { try { $request.Dispose() } catch { } }
+        if ($cts) { try { $cts.Dispose() } catch { } }
+        if ($client) { try { $client.Dispose() } catch { } }
+        $script:UpdateState = 'idle'
+        $script:UpdateStateMessage = ''
+        $script:LastUpdateError = $_.Exception.Message
+        return $false
+    }
+}
+
+function Complete-UpdateCheck {
+    $context = $script:UpdateCheckContext
+    if ($null -eq $context) {
+        return $null
+    }
+    $task = $context.Task
+    if ($null -eq $task -or -not $task.IsCompleted) {
+        return $null
+    }
+
+    $result = [pscustomobject]@{
+        Ok      = $false
+        Status  = 'Error'
+        Info    = $null
+        Message = ''
+        Manual  = [bool]$context.Manual
+    }
+    $response = $null
+    try {
+        if ($task.IsFaulted) {
+            $exceptionMessage = ''
+            try { $exceptionMessage = $task.Exception.GetBaseException().Message } catch { $exceptionMessage = '' }
+            if (-not $exceptionMessage) { $exceptionMessage = 'The request failed.' }
+            $result.Message = $exceptionMessage
+        }
+        elseif ($task.IsCanceled) {
+            $result.Message = 'The update check timed out.'
+        }
+        else {
+            $response = $task.Result
+            if ($null -eq $response) {
+                $result.Message = 'No response from GitHub.'
+            }
+            elseif (-not $response.IsSuccessStatusCode) {
+                $statusCode = [int]$response.StatusCode
+                if ($statusCode -eq 404) {
+                    $result.Status = 'NoRelease'
+                    $result.Ok = $true
+                    $result.Message = 'No published release was found on GitHub.'
+                }
+                else {
+                    $result.Message = ('GitHub returned HTTP {0}.' -f $statusCode)
+                }
+            }
+            else {
+                $bodyText = ''
+                try {
+                    if ($null -ne $response.Content) {
+                        $readTask = $response.Content.ReadAsStringAsync()
+                        if ($readTask.IsCompleted) {
+                            $bodyText = [string]$readTask.GetAwaiter().GetResult()
+                        }
+                    }
+                }
+                catch {
+                    $bodyText = ''
+                }
+                if (-not $bodyText -or -not $bodyText.Trim()) {
+                    $result.Message = 'GitHub returned an empty release response.'
+                }
+                else {
+                    $parsed = $null
+                    try { $parsed = $bodyText | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null }
+                    if ($null -eq $parsed) {
+                        $result.Message = 'GitHub returned an unreadable release response.'
+                    }
+                    else {
+                        $info = ConvertTo-UpdateInfoFromRelease -Release $parsed
+                        if ($null -eq $info) {
+                            $result.Ok = $true
+                            $result.Status = 'NoInstaller'
+                            $result.Message = 'The latest GitHub release does not include a Windows installer.'
+                        }
+                        elseif (Test-AppUpdateAvailable -CurrentVersion $script:AppVersion -LatestVersion $info.Version) {
+                            $result.Ok = $true
+                            $result.Status = 'Available'
+                            $result.Info = $info
+                        }
+                        else {
+                            $result.Ok = $true
+                            $result.Status = 'UpToDate'
+                        }
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        $result.Ok = $false
+        $result.Status = 'Error'
+        $result.Message = $_.Exception.Message
+    }
+    finally {
+        if ($response) { try { $response.Dispose() } catch { } }
+        if ($context.Request) { try { $context.Request.Dispose() } catch { } }
+        if ($context.Cts) { try { $context.Cts.Dispose() } catch { } }
+        if ($context.Client) { try { $context.Client.Dispose() } catch { } }
+        $script:UpdateCheckContext = $null
+    }
+    return $result
+}
+
+function Start-UpdateDownload {
+    param([Parameter(Mandatory = $true)]$Info)
+
+    if ($null -ne $script:UpdateDownloadContext) {
+        return $false
+    }
+    if ($script:UpdateState -eq 'applying') {
+        return $false
+    }
+    $client = $null
+    try {
+        $client = New-UpdateHttpClient -TimeoutMinutes ([double]$script:UpdateDownloadTimeoutMinutes)
+        $task = $client.GetByteArrayAsync([Uri]([string]$Info.DownloadUrl))
+        $script:UpdateDownloadContext = [pscustomobject]@{
+            Task      = $task
+            Client    = $client
+            Info      = $Info
+            StartedAt = Get-Date
+        }
+        $script:UpdatingVersion = [string]$Info.Version
+        $script:UpdateState = 'downloading'
+        $script:UpdateStateMessage = 'Downloading update v{0}...' -f $Info.Version
+        Update-TrayUi
+        return $true
+    }
+    catch {
+        if ($client) { try { $client.Dispose() } catch { } }
+        $script:UpdateState = 'idle'
+        $script:UpdateStateMessage = ''
+        $script:UpdatingVersion = ''
+        $script:LastUpdateError = $_.Exception.Message
+        $script:NextUpdateCheckAt = (Get-Date).AddMinutes([int]$script:UpdateRetryDelayMinutes)
+        Write-LocalLogWarning ('Update download to v{0} could not start: {1}' -f $Info.Version, $_.Exception.Message)
+        Update-TrayUi
+        return $false
+    }
+}
+
+function Complete-UpdateDownload {
+    $context = $script:UpdateDownloadContext
+    if ($null -eq $context) {
+        return $false
+    }
+    $task = $context.Task
+    if ($null -eq $task -or -not $task.IsCompleted) {
+        return $false
+    }
+
+    $info = $context.Info
+    $bytes = $null
+    $errorMessage = ''
+    try {
+        if ($task.IsFaulted) {
+            try { $errorMessage = $task.Exception.GetBaseException().Message } catch { $errorMessage = '' }
+            if (-not $errorMessage) { $errorMessage = 'The download failed.' }
+        }
+        elseif ($task.IsCanceled) {
+            $errorMessage = 'The download timed out.'
+        }
+        else {
+            $bytes = $task.Result
+        }
+    }
+    catch {
+        $errorMessage = $_.Exception.Message
+    }
+    finally {
+        if ($context.Client) { try { $context.Client.Dispose() } catch { } }
+        $script:UpdateDownloadContext = $null
+    }
+
+    if (-not $errorMessage) {
+        if ($null -eq $bytes -or $bytes.Length -eq 0) {
+            $errorMessage = 'The downloaded installer was empty.'
+        }
+        elseif ($bytes.Length -gt $script:UpdateMaxInstallerBytes) {
+            $errorMessage = 'The downloaded installer was larger than expected.'
+        }
+        elseif (-not (Test-UpdateDigestMatch -Bytes $bytes -Digest ([string]$info.Digest))) {
+            $errorMessage = 'The downloaded installer did not match the release checksum.'
+        }
+    }
+
+    if ($errorMessage) {
+        $script:UpdateState = 'idle'
+        $script:UpdateStateMessage = ''
+        $script:UpdatingVersion = ''
+        $script:LastUpdateError = $errorMessage
+        $script:NextUpdateCheckAt = (Get-Date).AddMinutes([int]$script:UpdateRetryDelayMinutes)
+        Write-LocalLogWarning ('Update to v{0} failed: {1}' -f $info.Version, $errorMessage)
+        Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Could not download update v{0}. {1}' -f $info.Version, $errorMessage) -IsError
+        Update-TrayUi
+        return $true
+    }
+
+    try {
+        $installerPath = Join-Path ([System.IO.Path]::GetTempPath()) ('Tally-Backup-Setup-{0}.exe' -f $info.Version)
+        if (Test-Path -LiteralPath $installerPath -PathType Leaf) {
+            Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::WriteAllBytes($installerPath, $bytes)
+        $script:PendingUpdateInstall = [pscustomobject]@{
+            Info          = $info
+            InstallerPath = $installerPath
+            DownloadedAt  = Get-Date
+        }
+        $script:UpdateAvailable = $info
+        $script:UpdateState = 'ready'
+        $script:UpdateStateMessage = 'Update v{0} ready to install' -f $info.Version
+        Write-Log ('Update v{0} downloaded and will be installed when no backup sync is running.' -f $info.Version)
+        Update-TrayUi
+        return $true
+    }
+    catch {
+        $script:UpdateState = 'idle'
+        $script:UpdateStateMessage = ''
+        $script:UpdatingVersion = ''
+        $script:LastUpdateError = $_.Exception.Message
+        $script:NextUpdateCheckAt = (Get-Date).AddMinutes([int]$script:UpdateRetryDelayMinutes)
+        Write-LocalLogWarning ('Update to v{0} failed: {1}' -f $info.Version, $_.Exception.Message)
+        Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Could not save update v{0}. {1}' -f $info.Version, $_.Exception.Message) -IsError
+        Update-TrayUi
+        return $true
+    }
+}
+
+function Handle-UpdateCheckResult {
+    param([Parameter(Mandatory = $true)]$Result)
+
+    $script:LastUpdateCheckAt = Get-Date
+    $script:NextUpdateCheckAt = (Get-Date).AddHours([int]$script:UpdateCheckIntervalHours)
+
+    if ($Result.Status -eq 'Error') {
+        $script:LastUpdateError = [string]$Result.Message
+        if ($Result.Manual) {
+            $messageText = "Could not check for updates.`n`n" + [string]$Result.Message
+            [System.Windows.Forms.MessageBox]::Show($messageText, 'Tally Backup', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+        else {
+            Write-LocalLogWarning ('Update check failed: {0}' -f $Result.Message)
+        }
+        return
+    }
+
+    if ($Result.Status -eq 'Available' -and $null -ne $Result.Info) {
+        $info = $Result.Info
+        $version = [string]$info.Version
+        $script:UpdateAvailable = $info
+        $script:UpdateAvailableVersion = $version
+        Write-Log ('Update available: v{0} (current v{1}).' -f $version, $script:AppVersion)
+
+        $installed = Test-TallyBackupInstalled
+        $autoUpdate = $false
+        if ($script:Config -and (Test-HasProperty -InputObject $script:Config -Name 'AutoUpdate')) {
+            $autoUpdate = [bool]$script:Config.AutoUpdate
+        }
+
+        if ($Result.Manual) {
+            if (-not $installed) {
+                $prompt = "Tally Backup v{0} is available (installed version v{1}).`n`nOpen the GitHub release page to download the installer?" -f $version, $script:AppVersion
+                $answer = [System.Windows.Forms.MessageBox]::Show($prompt, 'Tally Backup', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+                if ($answer -eq [System.Windows.Forms.DialogResult]::Yes -and $info.ReleaseUrl) {
+                    try { Start-Process -FilePath ([string]$info.ReleaseUrl) } catch { }
+                }
+                return
+            }
+            $prompt = "Tally Backup v{0} is available (installed version v{1}).`n`nInstall it now? The tray app closes briefly and restarts after installing." -f $version, $script:AppVersion
+            $answer = [System.Windows.Forms.MessageBox]::Show($prompt, 'Tally Backup', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+            if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+                [void](Start-UpdateDownload -Info $info)
+            }
+            else {
+                $script:DeclinedUpdateVersion = $version
+            }
+            return
+        }
+
+        if ($autoUpdate -and $installed -and ($script:DeclinedUpdateVersion -ne $version)) {
+            if ($script:NotifiedUpdateVersion -ne $version) {
+                $script:NotifiedUpdateVersion = $version
+                Show-UpdateNotification -Title 'Tally Backup update' -Message ('Version {0} is available and will be installed automatically.' -f $version)
+            }
+            [void](Start-UpdateDownload -Info $info)
+            return
+        }
+        if ($installed -and ($script:NotifiedUpdateVersion -ne $version)) {
+            $script:NotifiedUpdateVersion = $version
+            Show-UpdateNotification -Title 'Tally Backup update' -Message ('Version {0} is available. Choose "Update to v{0}" in the tray menu to install it.' -f $version)
+        }
+        return
+    }
+
+    if ($Result.Manual) {
+        if ($Result.Status -eq 'UpToDate') {
+            $messageText = 'Tally Backup v{0} is up to date.' -f $script:AppVersion
+            [System.Windows.Forms.MessageBox]::Show($messageText, 'Tally Backup', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        }
+        else {
+            $messageText = [string]$Result.Message
+            if (-not $messageText) { $messageText = 'No update is available.' }
+            [System.Windows.Forms.MessageBox]::Show($messageText, 'Tally Backup', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        }
+    }
+}
+
+function Get-UpdateInstallHelperScript {
+    return @'
+param(
+    [Parameter(Mandatory = $true)][string]$InstallerPath,
+    [Parameter(Mandatory = $true)][string]$TrayScriptPath,
+    [Parameter(Mandatory = $true)][string]$PowerShellPath,
+    [Parameter(Mandatory = $true)][int]$TrayPid,
+    [Parameter(Mandatory = $true)][string]$MarkerPath,
+    [Parameter(Mandatory = $true)][string]$Version,
+    [string]$PreviousVersion = '',
+    [string]$ConfigPath = ''
+)
+
+$ErrorActionPreference = 'Continue'
+
+# Wait for the tray process to exit so the installer can replace its files.
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $deadline) {
+    $stillRunning = $false
+    try {
+        $trayProcess = [System.Diagnostics.Process]::GetProcessById($TrayPid)
+        if ($trayProcess -and -not $trayProcess.HasExited) {
+            $stillRunning = $true
+        }
+    }
+    catch {
+        $stillRunning = $false
+    }
+    if (-not $stillRunning) {
+        break
+    }
+    Start-Sleep -Milliseconds 250
+}
+
+$exitCode = -1
+$errorMessage = ''
+try {
+    $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
+    $installProcess = Start-Process -FilePath $InstallerPath -ArgumentList $installerArgs -Wait -PassThru
+    if ($installProcess) {
+        $exitCode = [int]$installProcess.ExitCode
+    }
+}
+catch {
+    $errorMessage = $_.Exception.Message
+    $exitCode = -1
+}
+$installed = ($exitCode -eq 0 -or $exitCode -eq 3010)
+if (-not $installed -and -not $errorMessage) {
+    $errorMessage = ('The installer exited with code {0}.' -f $exitCode)
+}
+if ($installed) {
+    $installedScriptText = ''
+    try {
+        $installedScriptText = Get-Content -LiteralPath $TrayScriptPath -Raw -Encoding UTF8 -ErrorAction Stop
+    }
+    catch {
+        $installedScriptText = ''
+    }
+    $versionMarker = "`$script:AppVersion = '$Version'"
+    if (-not $installedScriptText -or $installedScriptText.IndexOf($versionMarker, [System.StringComparison]::Ordinal) -lt 0) {
+        $installed = $false
+        if (-not $errorMessage) {
+            $errorMessage = ('The installed script does not report version {0}.' -f $Version)
+        }
+    }
+}
+
+try {
+    $marker = [ordered]@{
+        Version         = $Version
+        PreviousVersion = $PreviousVersion
+        Installed       = [bool]$installed
+        ExitCode        = [int]$exitCode
+        Error           = [string]$errorMessage
+        TimestampUtc    = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    $json = $marker | ConvertTo-Json -Depth 3
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($MarkerPath, $json, $utf8NoBom)
+}
+catch { }
+
+if ($installed) {
+    try {
+        if (Test-Path -LiteralPath $InstallerPath -PathType Leaf) {
+            Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    catch { }
+}
+
+if (Test-Path -LiteralPath $TrayScriptPath -PathType Leaf) {
+    $escapedScript = $TrayScriptPath.Replace('"', '\"')
+    $trayArgs = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $escapedScript + '" -Tray'
+    if ($ConfigPath -and $ConfigPath.Trim()) {
+        $escapedConfig = $ConfigPath.Replace('"', '\"')
+        $trayArgs += ' -ConfigPath "' + $escapedConfig + '"'
+    }
+    try {
+        Start-Process -FilePath $PowerShellPath -ArgumentList $trayArgs -WindowStyle Hidden
+    }
+    catch { }
+}
+
+try {
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+}
+catch { }
+'@
+}
+
+function Invoke-UpdateInstall {
+    param([Parameter(Mandatory = $true)]$Pending)
+
+    if ($script:UpdateState -eq 'applying') {
+        return
+    }
+    if ($null -eq $Pending -or -not $Pending.InstallerPath -or -not (Test-Path -LiteralPath $Pending.InstallerPath -PathType Leaf)) {
+        $script:PendingUpdateInstall = $null
+        $script:UpdateState = 'idle'
+        $script:UpdateStateMessage = ''
+        $script:UpdatingVersion = ''
+        Update-TrayUi
+        return
+    }
+
+    $version = [string]$Pending.Info.Version
+    $script:UpdateState = 'applying'
+    $script:UpdateStateMessage = 'Installing update v{0}...' -f $version
+    $script:UpdatingVersion = $version
+    Update-TrayUi
+
+    $helperPath = ''
+    try {
+        $helperPath = Join-Path ([System.IO.Path]::GetTempPath()) ('TallyBackupUpdate-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
+        Write-AtomicTextFile -Path $helperPath -Content (Get-UpdateInstallHelperScript)
+        $markerPath = Join-Path $script:AppDir $script:UpdateMarkerFileName
+        $psExe = Get-PowerShellExecutable
+        $arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File {0} -InstallerPath {1} -TrayScriptPath {2} -PowerShellPath {3} -TrayPid {4} -MarkerPath {5} -Version {6} -PreviousVersion {7}' -f (ConvertTo-QuotedArgument $helperPath), (ConvertTo-QuotedArgument ([string]$Pending.InstallerPath)), (ConvertTo-QuotedArgument ([string]$script:ScriptPath)), (ConvertTo-QuotedArgument ([string]$psExe)), $PID, (ConvertTo-QuotedArgument $markerPath), (ConvertTo-QuotedArgument $version), (ConvertTo-QuotedArgument ([string]$script:AppVersion))
+        if ($script:ConfigPath -and $script:ConfigPath.Trim()) {
+            $arguments += (' -ConfigPath {0}' -f (ConvertTo-QuotedArgument ([string]$script:ConfigPath)))
+        }
+        $helperProcess = Start-Process -FilePath $psExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+        if ($null -eq $helperProcess) {
+            throw 'The update helper could not be started.'
+        }
+    }
+    catch {
+        if ($helperPath) {
+            try { Remove-Item -LiteralPath $helperPath -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        $script:UpdateState = 'ready'
+        $script:UpdateStateMessage = ''
+        $script:LastUpdateError = $_.Exception.Message
+        Write-LocalLogWarning ('Update to v{0} could not start: {1}' -f $version, $_.Exception.Message)
+        Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Could not start the update installer. ' + $_.Exception.Message) -IsError
+        Update-TrayUi
+        return
+    }
+
+    $script:PendingUpdateInstall = $null
+    Write-Log ('Installing Tally Backup v{0} from GitHub release.' -f $version)
+    Exit-TrayForUpdate
+}
+
+function Invoke-UpdateMenuAction {
+    if ($script:UpdateState -eq 'checking' -or $script:UpdateState -eq 'downloading' -or $script:UpdateState -eq 'applying') {
+        return
+    }
+    if (-not (Test-TallyBackupInstalled)) {
+        if ($script:UpdateAvailable) {
+            $releaseUrl = ''
+            if (Test-HasProperty -InputObject $script:UpdateAvailable -Name 'ReleaseUrl') {
+                $releaseUrl = [string]$script:UpdateAvailable.ReleaseUrl
+            }
+            if ($releaseUrl) {
+                try { Start-Process -FilePath $releaseUrl } catch { }
+            }
+            return
+        }
+        [void](Start-UpdateCheck -Manual)
+        return
+    }
+    if ($script:UpdateAvailable) {
+        if ($script:UpdateState -eq 'ready' -and $null -ne $script:PendingUpdateInstall) {
+            if ($null -ne $script:SyncProcess) {
+                [System.Windows.Forms.MessageBox]::Show('A backup sync is running. The update is installed automatically as soon as it finishes.', 'Tally Backup', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+                return
+            }
+            Invoke-UpdateInstall -Pending $script:PendingUpdateInstall
+            return
+        }
+        if ($script:SyncProcess) {
+            [System.Windows.Forms.MessageBox]::Show('A backup sync is running. Wait for it to finish, then install the update.', 'Tally Backup', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            return
+        }
+        [void](Start-UpdateDownload -Info $script:UpdateAvailable)
+        return
+    }
+    [void](Start-UpdateCheck -Manual)
+}
+
+function Update-TrayUpdateState {
+    if ($script:Exiting) {
+        return
+    }
+    $changed = $false
+
+    if ($null -ne $script:UpdateCheckContext) {
+        $checkResult = Complete-UpdateCheck
+        if ($null -ne $checkResult) {
+            $script:UpdateState = 'idle'
+            $script:UpdateStateMessage = ''
+            Handle-UpdateCheckResult -Result $checkResult
+            $changed = $true
+        }
+    }
+    if ($null -ne $script:UpdateDownloadContext) {
+        if (Complete-UpdateDownload) {
+            $changed = $true
+        }
+    }
+    if ($null -ne $script:PendingUpdateInstall -and $script:UpdateState -eq 'ready') {
+        if ($null -eq $script:SyncProcess -and -not $script:SettingsOpen) {
+            Invoke-UpdateInstall -Pending $script:PendingUpdateInstall
+            return
+        }
+    }
+    if ($null -eq $script:UpdateCheckContext -and $null -eq $script:UpdateDownloadContext -and $script:UpdateState -eq 'idle') {
+        if ($script:NextUpdateCheckAt -and (Get-Date) -ge $script:NextUpdateCheckAt) {
+            if ($null -eq $script:PendingUpdateInstall) {
+                if (Start-UpdateCheck) {
+                    $changed = $true
+                }
+            }
+            else {
+                $script:NextUpdateCheckAt = (Get-Date).AddHours([int]$script:UpdateCheckIntervalHours)
+            }
+        }
+    }
+    if ($changed) {
+        Update-TrayUi
+    }
+}
+
+function Complete-UpdateMarkerNotification {
+    $markerPath = Join-Path $script:AppDir $script:UpdateMarkerFileName
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+        return
+    }
+    $marker = $null
+    try {
+        $raw = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 -ErrorAction Stop
+        if ($raw -and $raw.Trim()) {
+            $marker = $raw | ConvertFrom-Json -ErrorAction Stop
+        }
+    }
+    catch {
+        $marker = $null
+    }
+    try { Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue } catch { }
+    if ($null -eq $marker) {
+        return
+    }
+    $version = ''
+    if (Test-HasProperty -InputObject $marker -Name 'Version') {
+        $version = [string]$marker.Version
+    }
+    $installed = $false
+    if (Test-HasProperty -InputObject $marker -Name 'Installed') {
+        $installed = [bool]$marker.Installed
+    }
+    if ($installed -and $version -and ((Compare-AppVersion -Left $script:AppVersion -Right $version) -ge 0)) {
+        Write-Log ('Tally Backup updated to v{0}.' -f $script:AppVersion)
+        Show-UpdateNotification -Title 'Tally Backup updated' -Message ('Tally Backup was updated to v{0}.' -f $script:AppVersion)
+    }
+    elseif (-not $installed) {
+        $errorText = ''
+        if (Test-HasProperty -InputObject $marker -Name 'Error') {
+            $errorText = [string]$marker.Error
+        }
+        if (-not $errorText) {
+            $errorText = 'The installer did not complete.'
+        }
+        Write-LocalLogWarning ('Tally Backup update to v{0} failed: {1}' -f $version, $errorText)
+        Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Update to v{0} did not install. {1}' -f $version, $errorText) -IsError
+    }
+}
+
+function Remove-StaleUpdateTempFiles {
+    param([double]$MinimumAgeHours = 24)
+
+    $tempDir = ''
+    try { $tempDir = [System.IO.Path]::GetTempPath() } catch { return }
+    if (-not $tempDir) {
+        return
+    }
+    $cutoff = [DateTime]::UtcNow.AddHours(-1 * [Math]::Max(1, $MinimumAgeHours))
+    $pendingPath = ''
+    if ($script:PendingUpdateInstall -and (Test-HasProperty -InputObject $script:PendingUpdateInstall -Name 'InstallerPath')) {
+        $pendingPath = [string]$script:PendingUpdateInstall.InstallerPath
+    }
+    foreach ($pattern in @('Tally-Backup-Setup-*.exe', 'TallyBackupUpdate-*.ps1')) {
+        $files = @()
+        try {
+            $files = @(Get-ChildItem -LiteralPath $tempDir -Filter $pattern -File -ErrorAction SilentlyContinue)
+        }
+        catch {
+            $files = @()
+        }
+        foreach ($file in $files) {
+            if ($null -eq $file) {
+                continue
+            }
+            if ($pendingPath -and $file.FullName.Trim() -ieq $pendingPath.Trim()) {
+                continue
+            }
+            try {
+                if ($file.LastWriteTimeUtc -gt $cutoff) {
+                    continue
+                }
+                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+            }
+            catch { }
+        }
+    }
+}
+
+function Stop-UpdateActivity {
+    $checkContext = $script:UpdateCheckContext
+    $script:UpdateCheckContext = $null
+    if ($checkContext) {
+        try { if ($checkContext.Cts) { $checkContext.Cts.Cancel() } } catch { }
+        try { if ($checkContext.Request) { $checkContext.Request.Dispose() } } catch { }
+        try { if ($checkContext.Cts) { $checkContext.Cts.Dispose() } } catch { }
+        try { if ($checkContext.Client) { $checkContext.Client.Dispose() } } catch { }
+    }
+    $downloadContext = $script:UpdateDownloadContext
+    $script:UpdateDownloadContext = $null
+    if ($downloadContext) {
+        try { if ($downloadContext.Client) { $downloadContext.Client.Dispose() } } catch { }
+    }
+    if ($script:PendingUpdateInstall) {
+        $pendingInstaller = ''
+        if (Test-HasProperty -InputObject $script:PendingUpdateInstall -Name 'InstallerPath') {
+            $pendingInstaller = [string]$script:PendingUpdateInstall.InstallerPath
+        }
+        if ($pendingInstaller) {
+            try { Remove-Item -LiteralPath $pendingInstaller -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        $script:PendingUpdateInstall = $null
+    }
+}
 # ===== src/50-tray.ps1 =====
 
 $script:TrayStateColors = @{
@@ -6192,7 +7308,7 @@ function Show-SettingsDialog {
         [void]$footerLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
 
         $lblFooterHint = New-Object System.Windows.Forms.Label
-        $lblFooterHint.Text = 'Settings are saved on this PC.'
+        $lblFooterHint.Text = 'Tally Backup v{0}. Settings are saved on this PC.' -f $script:AppVersion
         $lblFooterHint.AutoSize = $false
         $lblFooterHint.Dock = [System.Windows.Forms.DockStyle]::Fill
         $lblFooterHint.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
@@ -6336,6 +7452,18 @@ function Show-SettingsDialog {
         $rowCredentials.TabIndex = 4
         Add-CardRow -Card $cardBackup -Control $rowCredentials
 
+        $chkDeleteUploaded = New-SettingsCheckBox -Palette $palette -Text 'Delete local backup files after they are uploaded' -Checked ([bool]$Config.DeleteUploadedFiles) -Margin ([System.Windows.Forms.Padding]::new(0, 4, 0, 0))
+        $chkDeleteUploaded.TabIndex = 5
+        $ui.ChkDeleteUploaded = $chkDeleteUploaded
+
+        $lblDeleteUploadedHint = New-SettingsHintLabel -Palette $palette -Text 'Only files confirmed in Cloud Storage are deleted, and deletion is permanent (not moved to the Recycle Bin). Folders are kept, and files that change during a sync stay on this PC.' -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $deleteUploadedStack = New-StackPanel -Palette $palette -Controls @($chkDeleteUploaded, $lblDeleteUploadedHint)
+
+        $rowDeleteUploaded = New-FieldRow -Palette $palette -LabelText 'After upload' -Control $deleteUploadedStack
+        $rowDeleteUploaded.Margin = [System.Windows.Forms.Padding]::new(0)
+        $rowDeleteUploaded.TabIndex = 5
+        Add-CardRow -Card $cardBackup -Control $rowDeleteUploaded
+
         $txtSource.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         $txtBucket.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         Add-CardRow -Card $bodyLayout -Control $cardBackup
@@ -6387,9 +7515,23 @@ function Show-SettingsDialog {
         Add-CardRow -Card $cardNotifications -Control $notifyStack
         Add-CardRow -Card $bodyLayout -Control $cardNotifications
 
+        # Updates section card.
+        $cardUpdates = New-SettingsCard -Palette $palette -Title 'Updates' -TitleFont $sectionFont
+        $cardUpdates.TabIndex = 3
+
+        $chkAutoUpdate = New-SettingsCheckBox -Palette $palette -Text 'Install new releases automatically' -Checked ([bool]$Config.AutoUpdate)
+        $chkAutoUpdate.TabIndex = 0
+        $ui.ChkAutoUpdate = $chkAutoUpdate
+
+        $lblUpdateHint = New-SettingsHintLabel -Palette $palette -Text ('Tally Backup v{0} checks GitHub for new releases and installs the latest installer automatically. Turning this off still lets you check for updates from the tray menu.' -f $script:AppVersion) -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $updateStack = New-StackPanel -Palette $palette -Controls @($chkAutoUpdate, $lblUpdateHint)
+
+        Add-CardRow -Card $cardUpdates -Control $updateStack
+        Add-CardRow -Card $bodyLayout -Control $cardUpdates
+
         # Cloud logging section card.
         $cardCloudLogging = New-SettingsCard -Palette $palette -Title 'Cloud logging' -TitleFont $sectionFont
-        $cardCloudLogging.TabIndex = 3
+        $cardCloudLogging.TabIndex = 4
 
         $chkCloudLogging = New-SettingsCheckBox -Palette $palette -Text 'Send sync logs to Google Cloud Logging' -Checked ([bool]$Config.CloudLoggingEnabled) -Margin ([System.Windows.Forms.Padding]::new(0, 2, 0, 6))
         $chkCloudLogging.TabIndex = 1
@@ -6419,11 +7561,13 @@ function Show-SettingsDialog {
         $tips.SetToolTip($numInterval, 'How often Tally Backup checks the backup folder for new completed backups.')
         $tips.SetToolTip($chkStartup, 'Start Tally Backup automatically when you sign in to Windows.')
         $tips.SetToolTip($chkNotify, 'Show a desktop notification when a backup fails. Clicking the notification opens the log.')
+        $tips.SetToolTip($chkAutoUpdate, 'Download and install new GitHub releases automatically. The tray app restarts after updating.')
         $tips.SetToolTip($chkRunNow, 'Start a backup sync right after saving these settings.')
         $tips.SetToolTip($btnBrowse, 'Select the folder that contains the completed Tally backup files.')
         $tips.SetToolTip($btnBrowseServiceAccount, 'Select a Google Cloud service account key or gcloud ADC JSON file.')
         $tips.SetToolTip($chkCloudLogging, 'Write each sync run to Google Cloud Logging under the "tally-backup" log. Requires the Logs Writer role (roles/logging.logWriter).')
         $tips.SetToolTip($txtGcpProjectId, 'Google Cloud project ID used for Cloud Logging. Leave blank to read it from the service account key or ADC quota project.')
+        $tips.SetToolTip($chkDeleteUploaded, 'Permanently delete each local backup file after it is confirmed in Cloud Storage (not moved to the Recycle Bin). Folders are kept, and files that cannot be deleted stay on this PC.')
 
         [void]$form.Controls.Add($bodyPanel)
         [void]$form.Controls.Add($headerPanel)
@@ -6605,6 +7749,8 @@ function Show-SettingsDialog {
                 SyncIntervalMinutes = [int]$currentUi.NumInterval.Value
                 StartWithWindows    = [bool]$currentUi.ChkStartup.Checked
                 ShowNotifications   = [bool]$currentUi.ChkNotify.Checked
+                AutoUpdate          = [bool]$currentUi.ChkAutoUpdate.Checked
+                DeleteUploadedFiles = [bool]$currentUi.ChkDeleteUploaded.Checked
             }
 
             try {
@@ -6825,6 +7971,29 @@ function Update-TrayUi {
             $script:MenuItemPause.Text = 'Pause scheduled sync'
         }
     }
+    if ($script:MenuItemUpdate) {
+        $updateItem = $script:MenuItemUpdate
+        if ($script:UpdateState -eq 'checking') {
+            $updateItem.Text = 'Checking for updates...'
+            $updateItem.Enabled = $false
+        }
+        elseif ($script:UpdateState -eq 'downloading') {
+            $updateItem.Text = 'Downloading update v{0}...' -f $script:UpdatingVersion
+            $updateItem.Enabled = $false
+        }
+        elseif ($script:UpdateState -eq 'applying') {
+            $updateItem.Text = 'Installing update v{0}...' -f $script:UpdatingVersion
+            $updateItem.Enabled = $false
+        }
+        elseif ($script:UpdateAvailable -and $script:UpdateAvailable.PSObject.Properties['Version']) {
+            $updateItem.Text = 'Update to v{0}...' -f $script:UpdateAvailable.Version
+            $updateItem.Enabled = $true
+        }
+        else {
+            $updateItem.Text = 'Check for updates...'
+            $updateItem.Enabled = $true
+        }
+    }
 }
 
 function Get-SyncIntervalMinutes {
@@ -6918,6 +8087,9 @@ function Start-SyncRun {
     }
     if (-not [bool]$script:Config.CloudLoggingEnabled) {
         $arguments += '-NoCloudLogging'
+    }
+    if ([bool]$script:Config.DeleteUploadedFiles) {
+        $arguments += '-DeleteUploadedFiles'
     }
     $arguments += @(
         '-StableMinutes', [string][int]$script:Config.StableMinutes,
@@ -7258,6 +8430,31 @@ function Exit-TrayApp {
     [System.Windows.Forms.Application]::Exit()
 }
 
+function Exit-TrayForUpdate {
+    if ($script:SyncProcess) {
+        try {
+            if (-not $script:SyncProcess.HasExited) {
+                $script:SyncProcess.Kill()
+            }
+        }
+        catch { }
+        try { $script:SyncProcess.Dispose() } catch { }
+        $script:SyncProcess = $null
+    }
+
+    $script:Exiting = $true
+    if ($script:Timer) {
+        try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
+        $script:Timer = $null
+    }
+    if ($script:NotifyIcon) {
+        try { $script:NotifyIcon.Visible = $false } catch { }
+        try { $script:NotifyIcon.Dispose() } catch { }
+        $script:NotifyIcon = $null
+    }
+    [System.Windows.Forms.Application]::Exit()
+}
+
 function Exit-TrayForRestart {
     if ($script:SyncProcess) {
         try {
@@ -7324,6 +8521,7 @@ elseif ($isSyncMode) {
         }
     }
     $uploadStarted = $false
+    $deleteUploadedLocalFiles = [bool]$DeleteUploadedFiles
     $bucketName = ''
     $companySegment = ''
     $targetUri = ''
@@ -7501,6 +8699,24 @@ elseif ($isSyncMode) {
 
         $files = @(Get-BackupSourceFiles -SourcePath $SourcePath)
         if ($files.Count -eq 0) {
+            if ($deleteUploadedLocalFiles) {
+                # Files were removed after a previous upload (or Tally has not
+                # written a new backup yet); this is not an error.
+                $syncResultStatus = 'unchanged'
+                $syncResultMessage = 'Skipped: no local backup files were found.'
+                $syncResultSnapshotUri = ''
+                $syncResultFileCount = 0
+                $syncResultCompany = $companySegment
+                Write-Log -Message $syncResultMessage -Event 'sync_unchanged' -Fields ([ordered]@{
+                    status      = 'unchanged'
+                    files_total = 0
+                    source      = $SourcePath
+                    company     = $companySegment
+                    duration_ms = (Get-SyncDurationMs)
+                    exit_code   = 3
+                })
+                exit 3
+            }
             throw "No files were found in the backup source folder: $SourcePath"
         }
         $syncResultFileCount = $files.Count
@@ -7583,6 +8799,9 @@ elseif ($isSyncMode) {
             foreach ($entry in $dryRunPlan.UploadEntries) {
                 $dryObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
                 Write-Log ("DRY-RUN: upload '{0}' -> gs://{1}/{2}" -f $entry.File.FullName, $bucketName, $dryObjectName)
+            }
+            if ($deleteUploadedLocalFiles) {
+                Write-Log ("DRY-RUN: would delete {0} uploaded local file(s) from '{1}' after upload." -f $files.Count, $SourcePath)
             }
             $syncResultStatus = 'dry_run'
             $syncResultMessage = $dryRunMessage
@@ -7672,7 +8891,7 @@ elseif ($isSyncMode) {
                     company     = $companySegment
                 })
             }
-            if ($stateSnapshotMatches -and -not $stateNeedsRemoteVerify) {
+            if ($stateSnapshotMatches -and -not $stateNeedsRemoteVerify -and -not $deleteUploadedLocalFiles) {
                 $unchangedMessage = 'Skipped: this backup snapshot was already uploaded.'
                 Write-Log -Message $unchangedMessage -Event 'sync_unchanged' -Fields ([ordered]@{
                     status      = 'unchanged'
@@ -7811,8 +9030,48 @@ elseif ($isSyncMode) {
             Write-Log ("WARNING: Could not save sync state '{0}': {1}" -f $script:StatePath, $_.Exception.Message)
         }
 
-        $completedMessage = ("Sync completed: {0} (uploaded {1} file(s), skipped {2} unchanged)" -f $targetUri, $uploadEntries.Count, $mirrorPlan.SkippedCount)
-        Write-Log -Message $completedMessage -Event 'sync_completed' -Fields ([ordered]@{
+        # Delete local files only after the upload completed, the source was
+        # verified unchanged, and the state was saved. Every file in the plan
+        # was either uploaded in this run or matched an existing cloud object
+        # by MD5 during the freshly listed remote index.
+        $deleteResult = $null
+        if ($deleteUploadedLocalFiles) {
+            try {
+                $deleteResult = Remove-UploadedLocalBackupFiles -Entries $backupEntries -SourcePath $SourcePath
+                if ($deleteResult.DeletedCount -gt 0 -or $deleteResult.FailedCount -gt 0) {
+                    Write-Log -Message ("Deleted {0} uploaded local file(s) ({1} byte(s)) from '{2}'." -f $deleteResult.DeletedCount, $deleteResult.DeletedBytes, $SourcePath) -Event 'sync_log' -Fields ([ordered]@{
+                        status              = 'success'
+                        files_deleted       = $deleteResult.DeletedCount
+                        bytes_deleted       = $deleteResult.DeletedBytes
+                        files_delete_failed = $deleteResult.FailedCount
+                        source              = $SourcePath
+                        company             = $companySegment
+                    })
+                }
+                foreach ($deleteFailure in @($deleteResult.Failed)) {
+                    if ($null -eq $deleteFailure) { continue }
+                    Write-LocalLogWarning ("Could not delete uploaded local file '{0}': {1}" -f [string]$deleteFailure.Path, [string]$deleteFailure.Reason)
+                }
+                # Drop hash cache entries for files that are no longer on disk.
+                $remainingRelativePaths = New-Object System.Collections.Generic.List[string]
+                foreach ($entry in $backupEntries) {
+                    if (Test-Path -LiteralPath $entry.File.FullName -PathType Leaf) {
+                        [void]$remainingRelativePaths.Add([string]$entry.RelativePath)
+                    }
+                }
+                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths @($remainingRelativePaths.ToArray())
+            }
+            catch {
+                Write-LocalLogWarning ("Could not delete uploaded local files: {0}" -f $_.Exception.Message)
+            }
+        }
+
+        $localDeleteSummary = ''
+        if ($null -ne $deleteResult) {
+            $localDeleteSummary = ', deleted {0} local file(s)' -f $deleteResult.DeletedCount
+        }
+        $completedMessage = ("Sync completed: {0} (uploaded {1} file(s), skipped {2} unchanged{3})" -f $targetUri, $uploadEntries.Count, $mirrorPlan.SkippedCount, $localDeleteSummary)
+        $completedFields = [ordered]@{
             status         = 'success'
             files_total    = $files.Count
             files_uploaded = $uploadEntries.Count
@@ -7822,7 +9081,13 @@ elseif ($isSyncMode) {
             company        = $companySegment
             duration_ms    = (Get-SyncDurationMs)
             exit_code      = 0
-        })
+        }
+        if ($null -ne $deleteResult) {
+            $completedFields['files_deleted'] = $deleteResult.DeletedCount
+            $completedFields['bytes_deleted'] = $deleteResult.DeletedBytes
+            $completedFields['files_delete_failed'] = $deleteResult.FailedCount
+        }
+        Write-Log -Message $completedMessage -Event 'sync_completed' -Fields $completedFields
         $syncResultStatus = 'success'
         $syncResultMessage = $completedMessage
         $syncResultSnapshotUri = $targetUri
@@ -7975,6 +9240,7 @@ elseif ($isTrayMode) {
     $script:MenuItemRun = $null
     $script:MenuItemPause = $null
     $script:MenuItemCancel = $null
+    $script:MenuItemUpdate = $null
     $script:RestartEvent = $null
     $script:IconCache = $null
     $script:SettingsUi = $null
@@ -8078,6 +9344,11 @@ elseif ($isTrayMode) {
         $logItem.Add_Click({ Open-LogFromTray })
         [void]$script:Menu.Items.Add($logItem)
 
+        $script:MenuItemUpdate = New-Object System.Windows.Forms.ToolStripMenuItem
+        $script:MenuItemUpdate.Text = 'Check for updates...'
+        $script:MenuItemUpdate.Add_Click({ Invoke-UpdateMenuAction })
+        [void]$script:Menu.Items.Add($script:MenuItemUpdate)
+
         [void]$script:Menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 
         $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -8134,6 +9405,13 @@ elseif ($isTrayMode) {
                     Update-TrayUi
                 }
             }
+            try {
+                Update-TrayUpdateState
+            }
+            catch { }
+            if ($script:Exiting) {
+                return
+            }
             if (-not $script:Paused -and (Get-Date) -ge $script:NextRunAt) {
                 Start-SyncRun
             }
@@ -8152,6 +9430,9 @@ elseif ($isTrayMode) {
         }
         catch { }
 
+        $script:NextUpdateCheckAt = (Get-Date).AddSeconds([int]$script:UpdateFirstCheckDelaySeconds)
+        try { Remove-StaleUpdateTempFiles } catch { }
+        Complete-UpdateMarkerNotification
         Update-TrayUi
         $script:Timer.Start()
 
@@ -8163,6 +9444,7 @@ elseif ($isTrayMode) {
         [System.Windows.Forms.Application]::Run($context)
     }
     finally {
+        try { Stop-UpdateActivity } catch { }
         if ($script:Timer) {
             try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
             $script:Timer = $null

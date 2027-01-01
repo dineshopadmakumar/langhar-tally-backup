@@ -63,6 +63,8 @@ function Get-DefaultConfig {
         SyncIntervalMinutes = 15
         StartWithWindows    = $true
         ShowNotifications   = $true
+        AutoUpdate          = $true
+        DeleteUploadedFiles = $false
     }
 }
 
@@ -190,6 +192,12 @@ function Read-ConfigFromPath {
         }
         if ($null -ne $loaded.ShowNotifications) {
             $config.ShowNotifications = [bool]$loaded.ShowNotifications
+        }
+        if ($null -ne $loaded.AutoUpdate) {
+            $config.AutoUpdate = [bool]$loaded.AutoUpdate
+        }
+        if ($null -ne $loaded.DeleteUploadedFiles) {
+            $config.DeleteUploadedFiles = [bool]$loaded.DeleteUploadedFiles
         }
     }
     catch {

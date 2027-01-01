@@ -5,11 +5,20 @@ accounting backup folders to Google Cloud Storage.
 
 - **Tray app** — runs scheduled syncs, shows status and failure notifications,
   and opens the Settings dialog (source folder, bucket, credentials, sync
-  interval, pause, start with Windows).
+  interval, pause, start with Windows, delete local files after upload).
 - **Sync engine** — mirrors the source folder structure into the bucket and
   uploads files under a timestamped version name; existing objects are never
   overwritten. See the comment-based help at the top of
   `Tally-Backup.ps1` for the full behaviour, Cloud Logging events and exit codes.
+- **Delete uploaded files from this PC** — optional cleanup (Settings →
+  **Delete local backup files after they are uploaded**, config
+  `DeleteUploadedFiles`, CLI `-DeleteUploadedFiles`, off by default). Files are
+  deleted only after the upload succeeds and every file is confirmed in Cloud
+  Storage (uploaded in this run or matched by MD5 against an existing object).
+  Deletion is permanent: files are not moved to the Recycle Bin. Folders are
+  kept, and files that change during a sync or cannot be deleted stay on the PC;
+  the next sync retries them. An empty backup folder is treated as unchanged
+  (exit code 3) while the option is on.
 
 ## Install (Windows)
 
@@ -23,12 +32,18 @@ The installer builds a per-user install (no administrator prompt) in
 `%LOCALAPPDATA%\Programs\Tally Backup`:
 
 - stops a running Tally Backup tray, replaces `Tally-Backup.ps1` and the
-  runtime assets, and starts the tray again;
+  runtime assets (removing files from the previous version while preserving
+  settings, logs, sync state and the hash cache), and starts the tray again;
+- rewrites or removes the `LangharTallyBackup` Windows startup registration
+  to match the saved `StartWithWindows` setting;
 - creates the Start Menu shortcut **Tally Backup** (and optionally a desktop
   shortcut);
 - writes the default `sync-tally-backups.config.json` when missing;
 - registers **Tally Backup** in Windows Settings → Apps so it can be
   uninstalled.
+
+If an upgrade fails partway through, the previous app files are restored and
+the installer keeps the downloaded setup for a later retry.
 
 Settings, logs, sync state and the MD5 hash cache live next to the installed
 script and are preserved on upgrade. Backup folders on disk and objects in
@@ -36,8 +51,25 @@ Cloud Storage are never touched by install or uninstall.
 
 ### Update
 
-Run the new installer. It stops the running tray, replaces the app files and
-restarts the tray. There is no separate launcher script.
+The tray tooltip and menu show the running version. Installed copies check the
+latest GitHub release of `dineshopadmakumar/langhar-tally-backup` shortly after
+startup and every 6 hours. When a newer release is published with a
+`Tally-Backup-Setup-<version>.exe` asset, the tray app downloads it (verifying
+the release SHA-256 digest when GitHub provides one), waits for any running sync
+to finish, closes, runs the installer silently and restarts the new version.
+
+- Use **Check for updates...** / **Update to vX...** in the tray menu to check or
+  install on demand.
+- Clear **Install new releases automatically** in Settings (config `AutoUpdate`,
+  default `true`) to only be notified of new releases.
+- You can still run the new installer manually; it stops the running tray,
+  replaces the app files and restarts the tray. There is no separate launcher
+  script.
+
+To publish a release, bump `$script:AppVersion` in `src/00-entry.ps1`, rebuild
+(`python3 tools/build.py`), commit, and push a `v<version>` tag. The GitHub
+Actions workflow rejects tags that do not match `v<AppVersion>`, builds
+`dist/Tally-Backup-Setup-<version>.exe` and attaches it to the release.
 
 ### Uninstall
 
@@ -81,6 +113,7 @@ Invoke-Pester -Path .\tests
 | `Tally-Backup.ps1` | Generated runtime script installed by the installer (tray app, sync engine and CLI). |
 | `installer/Tally-Backup.iss` | Inno Setup 6 installer script (app files, shortcut, stop/restart tray, uninstaller). |
 | `installer/stop-tray.ps1` | Helper the installer/uninstaller runs to stop a running tray gracefully. |
+| `installer/startup-registration.ps1` | Rewrites or removes the `LangharTallyBackup` Run entry from the saved config during install/upgrade. |
 | `installer/sync-tally-backups.config.json` | Default config template installed only when no config exists. |
 | `tools/build.py` | Builds/checks `Tally-Backup.ps1` from `src/`. |
 | `tools/build-installer.py` | Validates inputs and builds the Windows installer with Inno Setup. |

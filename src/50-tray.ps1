@@ -918,7 +918,7 @@ function Show-SettingsDialog {
         [void]$footerLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
 
         $lblFooterHint = New-Object System.Windows.Forms.Label
-        $lblFooterHint.Text = 'Settings are saved on this PC.'
+        $lblFooterHint.Text = 'Tally Backup v{0}. Settings are saved on this PC.' -f $script:AppVersion
         $lblFooterHint.AutoSize = $false
         $lblFooterHint.Dock = [System.Windows.Forms.DockStyle]::Fill
         $lblFooterHint.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
@@ -1062,6 +1062,18 @@ function Show-SettingsDialog {
         $rowCredentials.TabIndex = 4
         Add-CardRow -Card $cardBackup -Control $rowCredentials
 
+        $chkDeleteUploaded = New-SettingsCheckBox -Palette $palette -Text 'Delete local backup files after they are uploaded' -Checked ([bool]$Config.DeleteUploadedFiles) -Margin ([System.Windows.Forms.Padding]::new(0, 4, 0, 0))
+        $chkDeleteUploaded.TabIndex = 5
+        $ui.ChkDeleteUploaded = $chkDeleteUploaded
+
+        $lblDeleteUploadedHint = New-SettingsHintLabel -Palette $palette -Text 'Only files confirmed in Cloud Storage are deleted, and deletion is permanent (not moved to the Recycle Bin). Folders are kept, and files that change during a sync stay on this PC.' -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $deleteUploadedStack = New-StackPanel -Palette $palette -Controls @($chkDeleteUploaded, $lblDeleteUploadedHint)
+
+        $rowDeleteUploaded = New-FieldRow -Palette $palette -LabelText 'After upload' -Control $deleteUploadedStack
+        $rowDeleteUploaded.Margin = [System.Windows.Forms.Padding]::new(0)
+        $rowDeleteUploaded.TabIndex = 5
+        Add-CardRow -Card $cardBackup -Control $rowDeleteUploaded
+
         $txtSource.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         $txtBucket.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         Add-CardRow -Card $bodyLayout -Control $cardBackup
@@ -1113,9 +1125,23 @@ function Show-SettingsDialog {
         Add-CardRow -Card $cardNotifications -Control $notifyStack
         Add-CardRow -Card $bodyLayout -Control $cardNotifications
 
+        # Updates section card.
+        $cardUpdates = New-SettingsCard -Palette $palette -Title 'Updates' -TitleFont $sectionFont
+        $cardUpdates.TabIndex = 3
+
+        $chkAutoUpdate = New-SettingsCheckBox -Palette $palette -Text 'Install new releases automatically' -Checked ([bool]$Config.AutoUpdate)
+        $chkAutoUpdate.TabIndex = 0
+        $ui.ChkAutoUpdate = $chkAutoUpdate
+
+        $lblUpdateHint = New-SettingsHintLabel -Palette $palette -Text ('Tally Backup v{0} checks GitHub for new releases and installs the latest installer automatically. Turning this off still lets you check for updates from the tray menu.' -f $script:AppVersion) -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $updateStack = New-StackPanel -Palette $palette -Controls @($chkAutoUpdate, $lblUpdateHint)
+
+        Add-CardRow -Card $cardUpdates -Control $updateStack
+        Add-CardRow -Card $bodyLayout -Control $cardUpdates
+
         # Cloud logging section card.
         $cardCloudLogging = New-SettingsCard -Palette $palette -Title 'Cloud logging' -TitleFont $sectionFont
-        $cardCloudLogging.TabIndex = 3
+        $cardCloudLogging.TabIndex = 4
 
         $chkCloudLogging = New-SettingsCheckBox -Palette $palette -Text 'Send sync logs to Google Cloud Logging' -Checked ([bool]$Config.CloudLoggingEnabled) -Margin ([System.Windows.Forms.Padding]::new(0, 2, 0, 6))
         $chkCloudLogging.TabIndex = 1
@@ -1145,11 +1171,13 @@ function Show-SettingsDialog {
         $tips.SetToolTip($numInterval, 'How often Tally Backup checks the backup folder for new completed backups.')
         $tips.SetToolTip($chkStartup, 'Start Tally Backup automatically when you sign in to Windows.')
         $tips.SetToolTip($chkNotify, 'Show a desktop notification when a backup fails. Clicking the notification opens the log.')
+        $tips.SetToolTip($chkAutoUpdate, 'Download and install new GitHub releases automatically. The tray app restarts after updating.')
         $tips.SetToolTip($chkRunNow, 'Start a backup sync right after saving these settings.')
         $tips.SetToolTip($btnBrowse, 'Select the folder that contains the completed Tally backup files.')
         $tips.SetToolTip($btnBrowseServiceAccount, 'Select a Google Cloud service account key or gcloud ADC JSON file.')
         $tips.SetToolTip($chkCloudLogging, 'Write each sync run to Google Cloud Logging under the "tally-backup" log. Requires the Logs Writer role (roles/logging.logWriter).')
         $tips.SetToolTip($txtGcpProjectId, 'Google Cloud project ID used for Cloud Logging. Leave blank to read it from the service account key or ADC quota project.')
+        $tips.SetToolTip($chkDeleteUploaded, 'Permanently delete each local backup file after it is confirmed in Cloud Storage (not moved to the Recycle Bin). Folders are kept, and files that cannot be deleted stay on this PC.')
 
         [void]$form.Controls.Add($bodyPanel)
         [void]$form.Controls.Add($headerPanel)
@@ -1331,6 +1359,8 @@ function Show-SettingsDialog {
                 SyncIntervalMinutes = [int]$currentUi.NumInterval.Value
                 StartWithWindows    = [bool]$currentUi.ChkStartup.Checked
                 ShowNotifications   = [bool]$currentUi.ChkNotify.Checked
+                AutoUpdate          = [bool]$currentUi.ChkAutoUpdate.Checked
+                DeleteUploadedFiles = [bool]$currentUi.ChkDeleteUploaded.Checked
             }
 
             try {
@@ -1551,6 +1581,29 @@ function Update-TrayUi {
             $script:MenuItemPause.Text = 'Pause scheduled sync'
         }
     }
+    if ($script:MenuItemUpdate) {
+        $updateItem = $script:MenuItemUpdate
+        if ($script:UpdateState -eq 'checking') {
+            $updateItem.Text = 'Checking for updates...'
+            $updateItem.Enabled = $false
+        }
+        elseif ($script:UpdateState -eq 'downloading') {
+            $updateItem.Text = 'Downloading update v{0}...' -f $script:UpdatingVersion
+            $updateItem.Enabled = $false
+        }
+        elseif ($script:UpdateState -eq 'applying') {
+            $updateItem.Text = 'Installing update v{0}...' -f $script:UpdatingVersion
+            $updateItem.Enabled = $false
+        }
+        elseif ($script:UpdateAvailable -and $script:UpdateAvailable.PSObject.Properties['Version']) {
+            $updateItem.Text = 'Update to v{0}...' -f $script:UpdateAvailable.Version
+            $updateItem.Enabled = $true
+        }
+        else {
+            $updateItem.Text = 'Check for updates...'
+            $updateItem.Enabled = $true
+        }
+    }
 }
 
 function Get-SyncIntervalMinutes {
@@ -1644,6 +1697,9 @@ function Start-SyncRun {
     }
     if (-not [bool]$script:Config.CloudLoggingEnabled) {
         $arguments += '-NoCloudLogging'
+    }
+    if ([bool]$script:Config.DeleteUploadedFiles) {
+        $arguments += '-DeleteUploadedFiles'
     }
     $arguments += @(
         '-StableMinutes', [string][int]$script:Config.StableMinutes,
@@ -1979,6 +2035,31 @@ function Exit-TrayApp {
     if ($script:NotifyIcon) {
         $script:NotifyIcon.Visible = $false
         $script:NotifyIcon.Dispose()
+        $script:NotifyIcon = $null
+    }
+    [System.Windows.Forms.Application]::Exit()
+}
+
+function Exit-TrayForUpdate {
+    if ($script:SyncProcess) {
+        try {
+            if (-not $script:SyncProcess.HasExited) {
+                $script:SyncProcess.Kill()
+            }
+        }
+        catch { }
+        try { $script:SyncProcess.Dispose() } catch { }
+        $script:SyncProcess = $null
+    }
+
+    $script:Exiting = $true
+    if ($script:Timer) {
+        try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
+        $script:Timer = $null
+    }
+    if ($script:NotifyIcon) {
+        try { $script:NotifyIcon.Visible = $false } catch { }
+        try { $script:NotifyIcon.Dispose() } catch { }
         $script:NotifyIcon = $null
     }
     [System.Windows.Forms.Application]::Exit()

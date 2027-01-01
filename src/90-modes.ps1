@@ -42,6 +42,7 @@ elseif ($isSyncMode) {
         }
     }
     $uploadStarted = $false
+    $deleteUploadedLocalFiles = [bool]$DeleteUploadedFiles
     $bucketName = ''
     $companySegment = ''
     $targetUri = ''
@@ -219,6 +220,24 @@ elseif ($isSyncMode) {
 
         $files = @(Get-BackupSourceFiles -SourcePath $SourcePath)
         if ($files.Count -eq 0) {
+            if ($deleteUploadedLocalFiles) {
+                # Files were removed after a previous upload (or Tally has not
+                # written a new backup yet); this is not an error.
+                $syncResultStatus = 'unchanged'
+                $syncResultMessage = 'Skipped: no local backup files were found.'
+                $syncResultSnapshotUri = ''
+                $syncResultFileCount = 0
+                $syncResultCompany = $companySegment
+                Write-Log -Message $syncResultMessage -Event 'sync_unchanged' -Fields ([ordered]@{
+                    status      = 'unchanged'
+                    files_total = 0
+                    source      = $SourcePath
+                    company     = $companySegment
+                    duration_ms = (Get-SyncDurationMs)
+                    exit_code   = 3
+                })
+                exit 3
+            }
             throw "No files were found in the backup source folder: $SourcePath"
         }
         $syncResultFileCount = $files.Count
@@ -301,6 +320,9 @@ elseif ($isSyncMode) {
             foreach ($entry in $dryRunPlan.UploadEntries) {
                 $dryObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
                 Write-Log ("DRY-RUN: upload '{0}' -> gs://{1}/{2}" -f $entry.File.FullName, $bucketName, $dryObjectName)
+            }
+            if ($deleteUploadedLocalFiles) {
+                Write-Log ("DRY-RUN: would delete {0} uploaded local file(s) from '{1}' after upload." -f $files.Count, $SourcePath)
             }
             $syncResultStatus = 'dry_run'
             $syncResultMessage = $dryRunMessage
@@ -390,7 +412,7 @@ elseif ($isSyncMode) {
                     company     = $companySegment
                 })
             }
-            if ($stateSnapshotMatches -and -not $stateNeedsRemoteVerify) {
+            if ($stateSnapshotMatches -and -not $stateNeedsRemoteVerify -and -not $deleteUploadedLocalFiles) {
                 $unchangedMessage = 'Skipped: this backup snapshot was already uploaded.'
                 Write-Log -Message $unchangedMessage -Event 'sync_unchanged' -Fields ([ordered]@{
                     status      = 'unchanged'
@@ -529,8 +551,48 @@ elseif ($isSyncMode) {
             Write-Log ("WARNING: Could not save sync state '{0}': {1}" -f $script:StatePath, $_.Exception.Message)
         }
 
-        $completedMessage = ("Sync completed: {0} (uploaded {1} file(s), skipped {2} unchanged)" -f $targetUri, $uploadEntries.Count, $mirrorPlan.SkippedCount)
-        Write-Log -Message $completedMessage -Event 'sync_completed' -Fields ([ordered]@{
+        # Delete local files only after the upload completed, the source was
+        # verified unchanged, and the state was saved. Every file in the plan
+        # was either uploaded in this run or matched an existing cloud object
+        # by MD5 during the freshly listed remote index.
+        $deleteResult = $null
+        if ($deleteUploadedLocalFiles) {
+            try {
+                $deleteResult = Remove-UploadedLocalBackupFiles -Entries $backupEntries -SourcePath $SourcePath
+                if ($deleteResult.DeletedCount -gt 0 -or $deleteResult.FailedCount -gt 0) {
+                    Write-Log -Message ("Deleted {0} uploaded local file(s) ({1} byte(s)) from '{2}'." -f $deleteResult.DeletedCount, $deleteResult.DeletedBytes, $SourcePath) -Event 'sync_log' -Fields ([ordered]@{
+                        status              = 'success'
+                        files_deleted       = $deleteResult.DeletedCount
+                        bytes_deleted       = $deleteResult.DeletedBytes
+                        files_delete_failed = $deleteResult.FailedCount
+                        source              = $SourcePath
+                        company             = $companySegment
+                    })
+                }
+                foreach ($deleteFailure in @($deleteResult.Failed)) {
+                    if ($null -eq $deleteFailure) { continue }
+                    Write-LocalLogWarning ("Could not delete uploaded local file '{0}': {1}" -f [string]$deleteFailure.Path, [string]$deleteFailure.Reason)
+                }
+                # Drop hash cache entries for files that are no longer on disk.
+                $remainingRelativePaths = New-Object System.Collections.Generic.List[string]
+                foreach ($entry in $backupEntries) {
+                    if (Test-Path -LiteralPath $entry.File.FullName -PathType Leaf) {
+                        [void]$remainingRelativePaths.Add([string]$entry.RelativePath)
+                    }
+                }
+                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths @($remainingRelativePaths.ToArray())
+            }
+            catch {
+                Write-LocalLogWarning ("Could not delete uploaded local files: {0}" -f $_.Exception.Message)
+            }
+        }
+
+        $localDeleteSummary = ''
+        if ($null -ne $deleteResult) {
+            $localDeleteSummary = ', deleted {0} local file(s)' -f $deleteResult.DeletedCount
+        }
+        $completedMessage = ("Sync completed: {0} (uploaded {1} file(s), skipped {2} unchanged{3})" -f $targetUri, $uploadEntries.Count, $mirrorPlan.SkippedCount, $localDeleteSummary)
+        $completedFields = [ordered]@{
             status         = 'success'
             files_total    = $files.Count
             files_uploaded = $uploadEntries.Count
@@ -540,7 +602,13 @@ elseif ($isSyncMode) {
             company        = $companySegment
             duration_ms    = (Get-SyncDurationMs)
             exit_code      = 0
-        })
+        }
+        if ($null -ne $deleteResult) {
+            $completedFields['files_deleted'] = $deleteResult.DeletedCount
+            $completedFields['bytes_deleted'] = $deleteResult.DeletedBytes
+            $completedFields['files_delete_failed'] = $deleteResult.FailedCount
+        }
+        Write-Log -Message $completedMessage -Event 'sync_completed' -Fields $completedFields
         $syncResultStatus = 'success'
         $syncResultMessage = $completedMessage
         $syncResultSnapshotUri = $targetUri
@@ -693,6 +761,7 @@ elseif ($isTrayMode) {
     $script:MenuItemRun = $null
     $script:MenuItemPause = $null
     $script:MenuItemCancel = $null
+    $script:MenuItemUpdate = $null
     $script:RestartEvent = $null
     $script:IconCache = $null
     $script:SettingsUi = $null
@@ -796,6 +865,11 @@ elseif ($isTrayMode) {
         $logItem.Add_Click({ Open-LogFromTray })
         [void]$script:Menu.Items.Add($logItem)
 
+        $script:MenuItemUpdate = New-Object System.Windows.Forms.ToolStripMenuItem
+        $script:MenuItemUpdate.Text = 'Check for updates...'
+        $script:MenuItemUpdate.Add_Click({ Invoke-UpdateMenuAction })
+        [void]$script:Menu.Items.Add($script:MenuItemUpdate)
+
         [void]$script:Menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 
         $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -852,6 +926,13 @@ elseif ($isTrayMode) {
                     Update-TrayUi
                 }
             }
+            try {
+                Update-TrayUpdateState
+            }
+            catch { }
+            if ($script:Exiting) {
+                return
+            }
             if (-not $script:Paused -and (Get-Date) -ge $script:NextRunAt) {
                 Start-SyncRun
             }
@@ -870,6 +951,9 @@ elseif ($isTrayMode) {
         }
         catch { }
 
+        $script:NextUpdateCheckAt = (Get-Date).AddSeconds([int]$script:UpdateFirstCheckDelaySeconds)
+        try { Remove-StaleUpdateTempFiles } catch { }
+        Complete-UpdateMarkerNotification
         Update-TrayUi
         $script:Timer.Start()
 
@@ -881,6 +965,7 @@ elseif ($isTrayMode) {
         [System.Windows.Forms.Application]::Run($context)
     }
     finally {
+        try { Stop-UpdateActivity } catch { }
         if ($script:Timer) {
             try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
             $script:Timer = $null

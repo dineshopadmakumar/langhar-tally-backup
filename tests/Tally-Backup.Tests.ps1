@@ -34,6 +34,7 @@ BeforeAll {
         'Get-BackupSourceFiles',
         'Get-BackupFileIdentity',
         'Test-BackupFileIdentityEqual',
+        'Remove-UploadedLocalBackupFiles',
         'Get-LocalFileMd5Info',
         'Get-LocalFileMd5InfoCached',
         'Read-LocalMd5Cache',
@@ -60,7 +61,14 @@ BeforeAll {
         'Get-CloudLogEventName',
         'ConvertTo-CloudLogLabelValue',
         'Add-CloudLogBufferEntry',
-        'Write-Log'
+        'Write-Log',
+        'Test-AppVersionString',
+        'ConvertTo-AppVersionParts',
+        'Compare-AppVersion',
+        'Test-AppUpdateAvailable',
+        'ConvertTo-UpdateInfoFromRelease',
+        'Get-BytesSha256Hex',
+        'Test-UpdateDigestMatch'
     )
     $definitions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
     foreach ($definition in $definitions) {
@@ -397,6 +405,7 @@ Describe 'Config read and write' {
         $config.BucketUri = 'gs://bucket/folder'
         $config.SyncIntervalMinutes = 9999
         $config.StableMinutes = -5
+        $config.DeleteUploadedFiles = $true
         Save-Config -Config $config -Path $path
 
         $loaded = Read-ConfigFromPath -Path $path
@@ -404,6 +413,8 @@ Describe 'Config read and write' {
         $loaded.BucketUri | Should -Be 'gs://bucket/folder'
         $loaded.SyncIntervalMinutes | Should -Be 1440
         $loaded.StableMinutes | Should -Be 0
+        $loaded.DeleteUploadedFiles | Should -Be $true
+        (Get-DefaultConfig).DeleteUploadedFiles | Should -Be $false
     }
 
     It 'preserves a corrupt config and falls back to defaults' {
@@ -485,6 +496,92 @@ Describe 'Get-BackupSourceFiles' {
         $names.Count | Should -Be 2
         $names[0] | Should -Be 'a.001'
         $names[1] | Should -Be 'b.001'
+    }
+}
+
+Describe 'Remove-UploadedLocalBackupFiles' {
+    It 'deletes a verified local file and reports the freed bytes' {
+        $source = Join-Path $TestDrive 'cleanup-source'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $filePath = Join-Path $source 'TDBK1800_100000.001'
+        Set-Content -LiteralPath $filePath -Value 'tally backup data'
+        $fileInfo = [System.IO.FileInfo]::new($filePath)
+        $null = $fileInfo.Length
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'TDBK1800_100000.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 1
+        $result.FailedCount | Should -Be 0
+        $result.DeletedBytes | Should -Be $fileInfo.Length
+        (Test-Path -LiteralPath $filePath) | Should -Be $false
+    }
+
+    It 'permanently deletes a read-only file without using the Recycle Bin' {
+        $source = Join-Path $TestDrive 'cleanup-readonly'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $filePath = Join-Path $source 'readonly.001'
+        Set-Content -LiteralPath $filePath -Value 'read only backup'
+        [System.IO.File]::SetAttributes($filePath, [System.IO.FileAttributes]::ReadOnly)
+        $fileInfo = [System.IO.FileInfo]::new($filePath)
+        $null = $fileInfo.Length
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'readonly.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 1
+        $result.FailedCount | Should -Be 0
+        (Test-Path -LiteralPath $filePath) | Should -Be $false
+    }
+
+    It 'keeps a file that changed after it was listed for upload' {
+        $source = Join-Path $TestDrive 'cleanup-changed'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $filePath = Join-Path $source 'changed.001'
+        Set-Content -LiteralPath $filePath -Value 'first'
+        $fileInfo = [System.IO.FileInfo]::new($filePath)
+        $null = $fileInfo.Length
+        $null = $fileInfo.LastWriteTimeUtc
+        [System.IO.File]::AppendAllText($filePath, ' second')
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'changed.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 0
+        $result.FailedCount | Should -Be 1
+        $result.Failed[0].Reason | Should -Match 'changed'
+        (Test-Path -LiteralPath $filePath) | Should -Be $true
+    }
+
+    It 'refuses to delete a file outside the backup source folder' {
+        $source = Join-Path $TestDrive 'cleanup-inside'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $outsidePath = Join-Path $TestDrive 'outside.001'
+        Set-Content -LiteralPath $outsidePath -Value 'do not delete'
+        $fileInfo = [System.IO.FileInfo]::new($outsidePath)
+        $null = $fileInfo.Length
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = '../outside.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 0
+        $result.FailedCount | Should -Be 1
+        $result.Failed[0].Reason | Should -Match 'outside'
+        (Test-Path -LiteralPath $outsidePath) | Should -Be $true
+    }
+
+    It 'skips files that are already gone' {
+        $source = Join-Path $TestDrive 'cleanup-missing'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $missingPath = Join-Path $source 'missing.001'
+        $fileInfo = [System.IO.FileInfo]::new($missingPath)
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'missing.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 0
+        $result.SkippedCount | Should -Be 1
+        $result.FailedCount | Should -Be 0
     }
 }
 
@@ -608,6 +705,49 @@ Describe 'New-GcsMirrorUploadPlan' {
         $plan = New-GcsMirrorUploadPlan -Bucket 'test-bucket' -JsonBase 'https://example.invalid/storage/v1' -Entries @($script:planEntry) -UploadFolders @('FY 26-27') -HashCache $null -VersionTimestamp '20261231-223500'
         $plan.UploadEntries.Count | Should -Be 1
         $plan.UploadEntries[0].FileName | Should -Be 'TDBK1800_100000-20261231-223500-2.001'
+    }
+}
+
+Describe 'Update version helpers' {
+    It 'compares versions with optional leading v and prerelease suffixes' {
+        Compare-AppVersion -Left '1.2.0' -Right '1.1.9' | Should -BeGreaterThan 0
+        Compare-AppVersion -Left 'v1.2.0' -Right '1.2.0' | Should -Be 0
+        Compare-AppVersion -Left '1.2.0' -Right '1.2.1' | Should -BeLessThan 0
+        Compare-AppVersion -Left '1.2.0' -Right '1.2.0-beta.1' | Should -BeGreaterThan 0
+    }
+
+    It 'detects only newer valid versions as updates' {
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion 'v1.0.1' | Should -Be $true
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion '1.0.0' | Should -Be $false
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion '0.9.9' | Should -Be $false
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion 'not-a-version' | Should -Be $false
+    }
+
+    It 'selects the matching installer asset from a GitHub release payload' {
+        $payload = '{"tag_name":"v1.2.3","html_url":"https://github.com/dineshopadmakumar/langhar-tally-backup/releases/tag/v1.2.3","assets":[{"name":"notes.txt","browser_download_url":"https://github.com/dineshopadmakumar/langhar-tally-backup/releases/download/v1.2.3/notes.txt"},{"name":"Tally-Backup-Setup-1.2.3.exe","browser_download_url":"https://github.com/dineshopadmakumar/langhar-tally-backup/releases/download/v1.2.3/Tally-Backup-Setup-1.2.3.exe","size":1234,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}'
+        $info = ConvertTo-UpdateInfoFromRelease -Release ($payload | ConvertFrom-Json)
+        $info | Should -Not -BeNullOrEmpty
+        $info.Version | Should -Be '1.2.3'
+        $info.AssetName | Should -Be 'Tally-Backup-Setup-1.2.3.exe'
+        $info.DownloadUrl | Should -Be 'https://github.com/dineshopadmakumar/langhar-tally-backup/releases/download/v1.2.3/Tally-Backup-Setup-1.2.3.exe'
+        $info.Digest | Should -Be 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    }
+
+    It 'ignores releases without a matching installer asset or GitHub download URL' {
+        $noAsset = '{"tag_name":"v1.2.3","assets":[{"name":"Tally-Backup-Setup-9.9.9.exe","browser_download_url":"https://github.com/a/b/releases/download/v1.2.3/Tally-Backup-Setup-9.9.9.exe"}]}' | ConvertFrom-Json
+        ConvertTo-UpdateInfoFromRelease -Release $noAsset | Should -BeNullOrEmpty
+
+        $badUrl = '{"tag_name":"v1.2.3","assets":[{"name":"Tally-Backup-Setup-1.2.3.exe","browser_download_url":"https://example.com/Tally-Backup-Setup-1.2.3.exe"}]}' | ConvertFrom-Json
+        ConvertTo-UpdateInfoFromRelease -Release $badUrl | Should -BeNullOrEmpty
+    }
+
+    It 'verifies the optional SHA-256 installer digest' {
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes('tally')
+        $hex = Get-BytesSha256Hex -Bytes $bytes
+        Test-UpdateDigestMatch -Bytes $bytes -Digest ('sha256:' + $hex) | Should -Be $true
+        Test-UpdateDigestMatch -Bytes $bytes -Digest ('sha256:' + ('0' * 64)) | Should -Be $false
+        Test-UpdateDigestMatch -Bytes $bytes -Digest '' | Should -Be $true
+        Test-UpdateDigestMatch -Bytes $bytes -Digest 'md5:abc' | Should -Be $false
     }
 }
 
