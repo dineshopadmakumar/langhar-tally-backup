@@ -952,6 +952,7 @@ elseif ($isTrayMode) {
         catch { }
 
         $script:NextUpdateCheckAt = (Get-Date).AddSeconds([int]$script:UpdateFirstCheckDelaySeconds)
+        try { Remove-StaleUpdateTempFiles } catch { }
         Complete-UpdateMarkerNotification
         Update-TrayUi
         $script:Timer.Start()

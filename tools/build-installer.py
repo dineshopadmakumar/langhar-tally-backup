@@ -99,6 +99,7 @@ def check_installer_inputs() -> None:
             fail(f"missing runtime asset: {asset}")
 
     check_text_file(INSTALLER_DIR / "stop-tray.ps1", "the tray-stop helper")
+    check_text_file(INSTALLER_DIR / "startup-registration.ps1", "the startup registration helper")
     check_text_file(INSTALLER_DIR / "sync-tally-backups.config.json", "the default config template")
     if not ISS_PATH.is_file():
         fail("missing installer/Tally-Backup.iss")
@@ -112,6 +113,7 @@ def check_installer_inputs() -> None:
     expected.add((ROOT / "Tally-Backup.ps1").resolve())
     expected.add((INSTALLER_DIR / "sync-tally-backups.config.json").resolve())
     expected.add((INSTALLER_DIR / "stop-tray.ps1").resolve())
+    expected.add((INSTALLER_DIR / "startup-registration.ps1").resolve())
 
     missing = sorted(str(path.relative_to(ROOT)) for path in expected - referenced)
     if missing:

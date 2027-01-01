@@ -32,12 +32,18 @@ The installer builds a per-user install (no administrator prompt) in
 `%LOCALAPPDATA%\Programs\Tally Backup`:
 
 - stops a running Tally Backup tray, replaces `Tally-Backup.ps1` and the
-  runtime assets, and starts the tray again;
+  runtime assets (removing files from the previous version while preserving
+  settings, logs, sync state and the hash cache), and starts the tray again;
+- rewrites or removes the `LangharTallyBackup` Windows startup registration
+  to match the saved `StartWithWindows` setting;
 - creates the Start Menu shortcut **Tally Backup** (and optionally a desktop
   shortcut);
 - writes the default `sync-tally-backups.config.json` when missing;
 - registers **Tally Backup** in Windows Settings → Apps so it can be
   uninstalled.
+
+If an upgrade fails partway through, the previous app files are restored and
+the installer keeps the downloaded setup for a later retry.
 
 Settings, logs, sync state and the MD5 hash cache live next to the installed
 script and are preserved on upgrade. Backup folders on disk and objects in
@@ -107,6 +113,7 @@ Invoke-Pester -Path .\tests
 | `Tally-Backup.ps1` | Generated runtime script installed by the installer (tray app, sync engine and CLI). |
 | `installer/Tally-Backup.iss` | Inno Setup 6 installer script (app files, shortcut, stop/restart tray, uninstaller). |
 | `installer/stop-tray.ps1` | Helper the installer/uninstaller runs to stop a running tray gracefully. |
+| `installer/startup-registration.ps1` | Rewrites or removes the `LangharTallyBackup` Run entry from the saved config during install/upgrade. |
 | `installer/sync-tally-backups.config.json` | Default config template installed only when no config exists. |
 | `tools/build.py` | Builds/checks `Tally-Backup.ps1` from `src/`. |
 | `tools/build-installer.py` | Validates inputs and builds the Windows installer with Inno Setup. |

@@ -6083,6 +6083,22 @@ $installed = ($exitCode -eq 0 -or $exitCode -eq 3010)
 if (-not $installed -and -not $errorMessage) {
     $errorMessage = ('The installer exited with code {0}.' -f $exitCode)
 }
+if ($installed) {
+    $installedScriptText = ''
+    try {
+        $installedScriptText = Get-Content -LiteralPath $TrayScriptPath -Raw -Encoding UTF8 -ErrorAction Stop
+    }
+    catch {
+        $installedScriptText = ''
+    }
+    $versionMarker = "`$script:AppVersion = '$Version'"
+    if (-not $installedScriptText -or $installedScriptText.IndexOf($versionMarker, [System.StringComparison]::Ordinal) -lt 0) {
+        $installed = $false
+        if (-not $errorMessage) {
+            $errorMessage = ('The installed script does not report version {0}.' -f $Version)
+        }
+    }
+}
 
 try {
     $marker = [ordered]@{
@@ -6099,12 +6115,14 @@ try {
 }
 catch { }
 
-try {
-    if (Test-Path -LiteralPath $InstallerPath -PathType Leaf) {
-        Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
+if ($installed) {
+    try {
+        if (Test-Path -LiteralPath $InstallerPath -PathType Leaf) {
+            Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
+        }
     }
+    catch { }
 }
-catch { }
 
 if (Test-Path -LiteralPath $TrayScriptPath -PathType Leaf) {
     $escapedScript = $TrayScriptPath.Replace('"', '\"')
@@ -6304,6 +6322,45 @@ function Complete-UpdateMarkerNotification {
     }
 }
 
+function Remove-StaleUpdateTempFiles {
+    param([double]$MinimumAgeHours = 24)
+
+    $tempDir = ''
+    try { $tempDir = [System.IO.Path]::GetTempPath() } catch { return }
+    if (-not $tempDir) {
+        return
+    }
+    $cutoff = [DateTime]::UtcNow.AddHours(-1 * [Math]::Max(1, $MinimumAgeHours))
+    $pendingPath = ''
+    if ($script:PendingUpdateInstall -and (Test-HasProperty -InputObject $script:PendingUpdateInstall -Name 'InstallerPath')) {
+        $pendingPath = [string]$script:PendingUpdateInstall.InstallerPath
+    }
+    foreach ($pattern in @('Tally-Backup-Setup-*.exe', 'TallyBackupUpdate-*.ps1')) {
+        $files = @()
+        try {
+            $files = @(Get-ChildItem -LiteralPath $tempDir -Filter $pattern -File -ErrorAction SilentlyContinue)
+        }
+        catch {
+            $files = @()
+        }
+        foreach ($file in $files) {
+            if ($null -eq $file) {
+                continue
+            }
+            if ($pendingPath -and $file.FullName.Trim() -ieq $pendingPath.Trim()) {
+                continue
+            }
+            try {
+                if ($file.LastWriteTimeUtc -gt $cutoff) {
+                    continue
+                }
+                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+            }
+            catch { }
+        }
+    }
+}
+
 function Stop-UpdateActivity {
     $checkContext = $script:UpdateCheckContext
     $script:UpdateCheckContext = $null
@@ -6317,6 +6374,16 @@ function Stop-UpdateActivity {
     $script:UpdateDownloadContext = $null
     if ($downloadContext) {
         try { if ($downloadContext.Client) { $downloadContext.Client.Dispose() } } catch { }
+    }
+    if ($script:PendingUpdateInstall) {
+        $pendingInstaller = ''
+        if (Test-HasProperty -InputObject $script:PendingUpdateInstall -Name 'InstallerPath') {
+            $pendingInstaller = [string]$script:PendingUpdateInstall.InstallerPath
+        }
+        if ($pendingInstaller) {
+            try { Remove-Item -LiteralPath $pendingInstaller -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        $script:PendingUpdateInstall = $null
     }
 }
 # ===== src/50-tray.ps1 =====
@@ -8380,6 +8447,11 @@ function Exit-TrayForUpdate {
         try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
         $script:Timer = $null
     }
+    if ($script:NotifyIcon) {
+        try { $script:NotifyIcon.Visible = $false } catch { }
+        try { $script:NotifyIcon.Dispose() } catch { }
+        $script:NotifyIcon = $null
+    }
     [System.Windows.Forms.Application]::Exit()
 }
 
@@ -9359,6 +9431,7 @@ elseif ($isTrayMode) {
         catch { }
 
         $script:NextUpdateCheckAt = (Get-Date).AddSeconds([int]$script:UpdateFirstCheckDelaySeconds)
+        try { Remove-StaleUpdateTempFiles } catch { }
         Complete-UpdateMarkerNotification
         Update-TrayUi
         $script:Timer.Start()

@@ -2057,6 +2057,11 @@ function Exit-TrayForUpdate {
         try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
         $script:Timer = $null
     }
+    if ($script:NotifyIcon) {
+        try { $script:NotifyIcon.Visible = $false } catch { }
+        try { $script:NotifyIcon.Dispose() } catch { }
+        $script:NotifyIcon = $null
+    }
     [System.Windows.Forms.Application]::Exit()
 }
 
