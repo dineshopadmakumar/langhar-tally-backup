@@ -719,6 +719,119 @@ function Test-BackupFileIdentityEqual {
     }
 }
 
+function Remove-UploadedLocalBackupFiles {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
+        [Parameter(Mandatory = $true)][string]$SourcePath
+    )
+
+    $deletedCount = 0
+    $skippedCount = 0
+    $deletedBytes = [long]0
+    $failed = New-Object System.Collections.Generic.List[object]
+
+    $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        $file = $null
+        if ($entry.PSObject.Properties['File']) { $file = $entry.File }
+        if ($null -eq $file) { continue }
+        $path = [string]$file.FullName
+        if (-not $path) { continue }
+
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $skippedCount++
+            continue
+        }
+
+        # Never delete outside the configured backup folder, even if an entry
+        # was tampered with or the path was replaced by a link.
+        $isWithinSource = $false
+        try {
+            $isWithinSource = Test-PathIsWithin -Path $path -ParentPath $sourceRoot
+        }
+        catch {
+            $isWithinSource = $false
+        }
+        if (-not $isWithinSource) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file is outside the backup source folder.'
+            })
+            continue
+        }
+
+        $expectedIdentity = $null
+        $currentIdentity = $null
+        try {
+            $attributes = [System.IO.File]::GetAttributes($path)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                [void]$failed.Add([pscustomobject]@{
+                    Path   = $path
+                    Reason = 'The file is a symbolic link or reparse point.'
+                })
+                continue
+            }
+            $expectedIdentity = [pscustomobject]@{
+                Length            = [long]$file.Length
+                LastWriteUtcTicks = [long]$file.LastWriteTimeUtc.Ticks
+                CreationUtcTicks  = [long]$file.CreationTimeUtc.Ticks
+            }
+            $currentIdentity = Get-BackupFileIdentity -Path $path
+        }
+        catch {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = $_.Exception.Message
+            })
+            continue
+        }
+        if (-not (Test-BackupFileIdentityEqual -First $expectedIdentity -Second $currentIdentity)) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file changed after it was uploaded.'
+            })
+            continue
+        }
+
+        try {
+            # Delete permanently; System.IO.File.Delete never uses the Recycle
+            # Bin. Clear the read-only attribute first because .NET refuses to
+            # delete read-only files on Windows.
+            $deleteAttributes = [System.IO.File]::GetAttributes($path)
+            if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
+                [System.IO.File]::SetAttributes($path, $updatedAttributes)
+            }
+            [System.IO.File]::Delete($path)
+        }
+        catch {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = $_.Exception.Message
+            })
+            continue
+        }
+        if (Test-Path -LiteralPath $path) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file still exists after deletion.'
+            })
+            continue
+        }
+        $deletedCount++
+        $deletedBytes += [long]$expectedIdentity.Length
+    }
+
+    return [pscustomobject]@{
+        DeletedCount = $deletedCount
+        DeletedBytes = $deletedBytes
+        SkippedCount = $skippedCount
+        FailedCount  = $failed.Count
+        Failed       = @($failed.ToArray())
+    }
+}
+
 function Get-Md5HexFromBase64 {
     param([AllowEmptyString()][string]$Base64 = '')
 

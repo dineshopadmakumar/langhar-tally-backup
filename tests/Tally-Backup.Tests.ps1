@@ -34,6 +34,7 @@ BeforeAll {
         'Get-BackupSourceFiles',
         'Get-BackupFileIdentity',
         'Test-BackupFileIdentityEqual',
+        'Remove-UploadedLocalBackupFiles',
         'Get-LocalFileMd5Info',
         'Get-LocalFileMd5InfoCached',
         'Read-LocalMd5Cache',
@@ -404,6 +405,7 @@ Describe 'Config read and write' {
         $config.BucketUri = 'gs://bucket/folder'
         $config.SyncIntervalMinutes = 9999
         $config.StableMinutes = -5
+        $config.DeleteUploadedFiles = $true
         Save-Config -Config $config -Path $path
 
         $loaded = Read-ConfigFromPath -Path $path
@@ -411,6 +413,8 @@ Describe 'Config read and write' {
         $loaded.BucketUri | Should -Be 'gs://bucket/folder'
         $loaded.SyncIntervalMinutes | Should -Be 1440
         $loaded.StableMinutes | Should -Be 0
+        $loaded.DeleteUploadedFiles | Should -Be $true
+        (Get-DefaultConfig).DeleteUploadedFiles | Should -Be $false
     }
 
     It 'preserves a corrupt config and falls back to defaults' {
@@ -492,6 +496,92 @@ Describe 'Get-BackupSourceFiles' {
         $names.Count | Should -Be 2
         $names[0] | Should -Be 'a.001'
         $names[1] | Should -Be 'b.001'
+    }
+}
+
+Describe 'Remove-UploadedLocalBackupFiles' {
+    It 'deletes a verified local file and reports the freed bytes' {
+        $source = Join-Path $TestDrive 'cleanup-source'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $filePath = Join-Path $source 'TDBK1800_100000.001'
+        Set-Content -LiteralPath $filePath -Value 'tally backup data'
+        $fileInfo = [System.IO.FileInfo]::new($filePath)
+        $null = $fileInfo.Length
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'TDBK1800_100000.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 1
+        $result.FailedCount | Should -Be 0
+        $result.DeletedBytes | Should -Be $fileInfo.Length
+        (Test-Path -LiteralPath $filePath) | Should -Be $false
+    }
+
+    It 'permanently deletes a read-only file without using the Recycle Bin' {
+        $source = Join-Path $TestDrive 'cleanup-readonly'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $filePath = Join-Path $source 'readonly.001'
+        Set-Content -LiteralPath $filePath -Value 'read only backup'
+        [System.IO.File]::SetAttributes($filePath, [System.IO.FileAttributes]::ReadOnly)
+        $fileInfo = [System.IO.FileInfo]::new($filePath)
+        $null = $fileInfo.Length
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'readonly.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 1
+        $result.FailedCount | Should -Be 0
+        (Test-Path -LiteralPath $filePath) | Should -Be $false
+    }
+
+    It 'keeps a file that changed after it was listed for upload' {
+        $source = Join-Path $TestDrive 'cleanup-changed'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $filePath = Join-Path $source 'changed.001'
+        Set-Content -LiteralPath $filePath -Value 'first'
+        $fileInfo = [System.IO.FileInfo]::new($filePath)
+        $null = $fileInfo.Length
+        $null = $fileInfo.LastWriteTimeUtc
+        [System.IO.File]::AppendAllText($filePath, ' second')
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'changed.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 0
+        $result.FailedCount | Should -Be 1
+        $result.Failed[0].Reason | Should -Match 'changed'
+        (Test-Path -LiteralPath $filePath) | Should -Be $true
+    }
+
+    It 'refuses to delete a file outside the backup source folder' {
+        $source = Join-Path $TestDrive 'cleanup-inside'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $outsidePath = Join-Path $TestDrive 'outside.001'
+        Set-Content -LiteralPath $outsidePath -Value 'do not delete'
+        $fileInfo = [System.IO.FileInfo]::new($outsidePath)
+        $null = $fileInfo.Length
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = '../outside.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 0
+        $result.FailedCount | Should -Be 1
+        $result.Failed[0].Reason | Should -Match 'outside'
+        (Test-Path -LiteralPath $outsidePath) | Should -Be $true
+    }
+
+    It 'skips files that are already gone' {
+        $source = Join-Path $TestDrive 'cleanup-missing'
+        New-Item -ItemType Directory -Path $source -Force | Out-Null
+        $missingPath = Join-Path $source 'missing.001'
+        $fileInfo = [System.IO.FileInfo]::new($missingPath)
+        $entries = @([pscustomobject]@{ File = $fileInfo; RelativePath = 'missing.001' })
+
+        $result = Remove-UploadedLocalBackupFiles -Entries $entries -SourcePath $source
+
+        $result.DeletedCount | Should -Be 0
+        $result.SkippedCount | Should -Be 1
+        $result.FailedCount | Should -Be 0
     }
 }
 

@@ -34,6 +34,14 @@ Modes:
     (for example FY 26-27/TDBK1800_100000-20261231-223500.001). Existing objects
     are never overwritten: files whose content (MD5) already exists in the bucket
     are skipped. No timestamped snapshot folders or completion markers are created.
+    With -DeleteUploadedFiles (or config DeleteUploadedFiles, off by default), local
+    files are permanently deleted after the upload completes (not moved to the Recycle
+    Bin) and every file is verified present in Cloud Storage (uploaded in this run or
+    matched by MD5 against an existing object).
+    Files that change during sync, files outside the source folder and files that
+    cannot be deleted are kept and reported; empty subfolders are left in place. When
+    the option is on, an empty source folder is an unchanged result (exit code 3)
+    instead of an error, so the app keeps running after cleanup.
     Sync mode is also selected automatically when sync parameters are supplied
     without -Tray. When -ResultPath is
     supplied, a JSON result (Status, Message, SnapshotUri, FileCount, CompanyName,
@@ -58,6 +66,7 @@ Tray examples:
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DryRun
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DeleteUploadedFiles
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Latest' -CompanyName 'Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
@@ -83,7 +92,11 @@ sync-tally-backups.state.json. Local MD5 hashes use
 sync-tally-backups.hashcache.json next to the state file (override with
 -HashCachePath). New configs default StartWithWindows to true, matching the installer's
 fresh-install setup; clear the option in Settings to disable Windows startup.
-The sync never deletes local backup files.
+The sync never deletes local backup files unless DeleteUploadedFiles is enabled in
+Settings (or -DeleteUploadedFiles is passed on the command line). Files are deleted
+only after a successful upload and after each file is confirmed in Cloud Storage
+(uploaded in this run or matched by MD5 against an existing object). Deletion is
+permanent (the Recycle Bin is not used). Folders are left in place.
 
 Bucket layout inside the bucket (default gs://langhar-tally-backup):
   <backup-folder>/<name>-<yyyyMMdd-HHmmss>.<ext>  (every uploaded file gets the
@@ -170,6 +183,8 @@ param(
     [int]$StableMinutes = 5,
 
     [switch]$DryRun,
+
+    [switch]$DeleteUploadedFiles,
 
     [string]$LogPath = '',
 
@@ -272,7 +287,7 @@ if (-not $isSyncMode -and -not $isTrayMode) {
     $syncParameterNames = @(
         'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
         'GcpProjectId', 'NoCloudLogging',
-        'StableMinutes', 'DryRun', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
+        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
     )
     foreach ($parameterName in $syncParameterNames) {
         if ($PSBoundParameters.ContainsKey($parameterName)) {
@@ -360,6 +375,7 @@ function Get-DefaultConfig {
         StartWithWindows    = $true
         ShowNotifications   = $true
         AutoUpdate          = $true
+        DeleteUploadedFiles = $false
     }
 }
 
@@ -490,6 +506,9 @@ function Read-ConfigFromPath {
         }
         if ($null -ne $loaded.AutoUpdate) {
             $config.AutoUpdate = [bool]$loaded.AutoUpdate
+        }
+        if ($null -ne $loaded.DeleteUploadedFiles) {
+            $config.DeleteUploadedFiles = [bool]$loaded.DeleteUploadedFiles
         }
     }
     catch {
@@ -3231,6 +3250,119 @@ function Test-BackupFileIdentityEqual {
     }
     catch {
         return $false
+    }
+}
+
+function Remove-UploadedLocalBackupFiles {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()]$Entries,
+        [Parameter(Mandatory = $true)][string]$SourcePath
+    )
+
+    $deletedCount = 0
+    $skippedCount = 0
+    $deletedBytes = [long]0
+    $failed = New-Object System.Collections.Generic.List[object]
+
+    $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        $file = $null
+        if ($entry.PSObject.Properties['File']) { $file = $entry.File }
+        if ($null -eq $file) { continue }
+        $path = [string]$file.FullName
+        if (-not $path) { continue }
+
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $skippedCount++
+            continue
+        }
+
+        # Never delete outside the configured backup folder, even if an entry
+        # was tampered with or the path was replaced by a link.
+        $isWithinSource = $false
+        try {
+            $isWithinSource = Test-PathIsWithin -Path $path -ParentPath $sourceRoot
+        }
+        catch {
+            $isWithinSource = $false
+        }
+        if (-not $isWithinSource) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file is outside the backup source folder.'
+            })
+            continue
+        }
+
+        $expectedIdentity = $null
+        $currentIdentity = $null
+        try {
+            $attributes = [System.IO.File]::GetAttributes($path)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                [void]$failed.Add([pscustomobject]@{
+                    Path   = $path
+                    Reason = 'The file is a symbolic link or reparse point.'
+                })
+                continue
+            }
+            $expectedIdentity = [pscustomobject]@{
+                Length            = [long]$file.Length
+                LastWriteUtcTicks = [long]$file.LastWriteTimeUtc.Ticks
+                CreationUtcTicks  = [long]$file.CreationTimeUtc.Ticks
+            }
+            $currentIdentity = Get-BackupFileIdentity -Path $path
+        }
+        catch {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = $_.Exception.Message
+            })
+            continue
+        }
+        if (-not (Test-BackupFileIdentityEqual -First $expectedIdentity -Second $currentIdentity)) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file changed after it was uploaded.'
+            })
+            continue
+        }
+
+        try {
+            # Delete permanently; System.IO.File.Delete never uses the Recycle
+            # Bin. Clear the read-only attribute first because .NET refuses to
+            # delete read-only files on Windows.
+            $deleteAttributes = [System.IO.File]::GetAttributes($path)
+            if (($deleteAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                $updatedAttributes = [System.IO.FileAttributes]([int]$deleteAttributes -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
+                [System.IO.File]::SetAttributes($path, $updatedAttributes)
+            }
+            [System.IO.File]::Delete($path)
+        }
+        catch {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = $_.Exception.Message
+            })
+            continue
+        }
+        if (Test-Path -LiteralPath $path) {
+            [void]$failed.Add([pscustomobject]@{
+                Path   = $path
+                Reason = 'The file still exists after deletion.'
+            })
+            continue
+        }
+        $deletedCount++
+        $deletedBytes += [long]$expectedIdentity.Length
+    }
+
+    return [pscustomobject]@{
+        DeletedCount = $deletedCount
+        DeletedBytes = $deletedBytes
+        SkippedCount = $skippedCount
+        FailedCount  = $failed.Count
+        Failed       = @($failed.ToArray())
     }
 }
 
@@ -7253,6 +7385,18 @@ function Show-SettingsDialog {
         $rowCredentials.TabIndex = 4
         Add-CardRow -Card $cardBackup -Control $rowCredentials
 
+        $chkDeleteUploaded = New-SettingsCheckBox -Palette $palette -Text 'Delete local backup files after they are uploaded' -Checked ([bool]$Config.DeleteUploadedFiles) -Margin ([System.Windows.Forms.Padding]::new(0, 4, 0, 0))
+        $chkDeleteUploaded.TabIndex = 5
+        $ui.ChkDeleteUploaded = $chkDeleteUploaded
+
+        $lblDeleteUploadedHint = New-SettingsHintLabel -Palette $palette -Text 'Only files confirmed in Cloud Storage are deleted, and deletion is permanent (not moved to the Recycle Bin). Folders are kept, and files that change during a sync stay on this PC.' -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $deleteUploadedStack = New-StackPanel -Palette $palette -Controls @($chkDeleteUploaded, $lblDeleteUploadedHint)
+
+        $rowDeleteUploaded = New-FieldRow -Palette $palette -LabelText 'After upload' -Control $deleteUploadedStack
+        $rowDeleteUploaded.Margin = [System.Windows.Forms.Padding]::new(0)
+        $rowDeleteUploaded.TabIndex = 5
+        Add-CardRow -Card $cardBackup -Control $rowDeleteUploaded
+
         $txtSource.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         $txtBucket.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         Add-CardRow -Card $bodyLayout -Control $cardBackup
@@ -7356,6 +7500,7 @@ function Show-SettingsDialog {
         $tips.SetToolTip($btnBrowseServiceAccount, 'Select a Google Cloud service account key or gcloud ADC JSON file.')
         $tips.SetToolTip($chkCloudLogging, 'Write each sync run to Google Cloud Logging under the "tally-backup" log. Requires the Logs Writer role (roles/logging.logWriter).')
         $tips.SetToolTip($txtGcpProjectId, 'Google Cloud project ID used for Cloud Logging. Leave blank to read it from the service account key or ADC quota project.')
+        $tips.SetToolTip($chkDeleteUploaded, 'Permanently delete each local backup file after it is confirmed in Cloud Storage (not moved to the Recycle Bin). Folders are kept, and files that cannot be deleted stay on this PC.')
 
         [void]$form.Controls.Add($bodyPanel)
         [void]$form.Controls.Add($headerPanel)
@@ -7538,6 +7683,7 @@ function Show-SettingsDialog {
                 StartWithWindows    = [bool]$currentUi.ChkStartup.Checked
                 ShowNotifications   = [bool]$currentUi.ChkNotify.Checked
                 AutoUpdate          = [bool]$currentUi.ChkAutoUpdate.Checked
+                DeleteUploadedFiles = [bool]$currentUi.ChkDeleteUploaded.Checked
             }
 
             try {
@@ -7874,6 +8020,9 @@ function Start-SyncRun {
     }
     if (-not [bool]$script:Config.CloudLoggingEnabled) {
         $arguments += '-NoCloudLogging'
+    }
+    if ([bool]$script:Config.DeleteUploadedFiles) {
+        $arguments += '-DeleteUploadedFiles'
     }
     $arguments += @(
         '-StableMinutes', [string][int]$script:Config.StableMinutes,
@@ -8300,6 +8449,7 @@ elseif ($isSyncMode) {
         }
     }
     $uploadStarted = $false
+    $deleteUploadedLocalFiles = [bool]$DeleteUploadedFiles
     $bucketName = ''
     $companySegment = ''
     $targetUri = ''
@@ -8477,6 +8627,24 @@ elseif ($isSyncMode) {
 
         $files = @(Get-BackupSourceFiles -SourcePath $SourcePath)
         if ($files.Count -eq 0) {
+            if ($deleteUploadedLocalFiles) {
+                # Files were removed after a previous upload (or Tally has not
+                # written a new backup yet); this is not an error.
+                $syncResultStatus = 'unchanged'
+                $syncResultMessage = 'Skipped: no local backup files were found.'
+                $syncResultSnapshotUri = ''
+                $syncResultFileCount = 0
+                $syncResultCompany = $companySegment
+                Write-Log -Message $syncResultMessage -Event 'sync_unchanged' -Fields ([ordered]@{
+                    status      = 'unchanged'
+                    files_total = 0
+                    source      = $SourcePath
+                    company     = $companySegment
+                    duration_ms = (Get-SyncDurationMs)
+                    exit_code   = 3
+                })
+                exit 3
+            }
             throw "No files were found in the backup source folder: $SourcePath"
         }
         $syncResultFileCount = $files.Count
@@ -8559,6 +8727,9 @@ elseif ($isSyncMode) {
             foreach ($entry in $dryRunPlan.UploadEntries) {
                 $dryObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
                 Write-Log ("DRY-RUN: upload '{0}' -> gs://{1}/{2}" -f $entry.File.FullName, $bucketName, $dryObjectName)
+            }
+            if ($deleteUploadedLocalFiles) {
+                Write-Log ("DRY-RUN: would delete {0} uploaded local file(s) from '{1}' after upload." -f $files.Count, $SourcePath)
             }
             $syncResultStatus = 'dry_run'
             $syncResultMessage = $dryRunMessage
@@ -8648,7 +8819,7 @@ elseif ($isSyncMode) {
                     company     = $companySegment
                 })
             }
-            if ($stateSnapshotMatches -and -not $stateNeedsRemoteVerify) {
+            if ($stateSnapshotMatches -and -not $stateNeedsRemoteVerify -and -not $deleteUploadedLocalFiles) {
                 $unchangedMessage = 'Skipped: this backup snapshot was already uploaded.'
                 Write-Log -Message $unchangedMessage -Event 'sync_unchanged' -Fields ([ordered]@{
                     status      = 'unchanged'
@@ -8787,8 +8958,48 @@ elseif ($isSyncMode) {
             Write-Log ("WARNING: Could not save sync state '{0}': {1}" -f $script:StatePath, $_.Exception.Message)
         }
 
-        $completedMessage = ("Sync completed: {0} (uploaded {1} file(s), skipped {2} unchanged)" -f $targetUri, $uploadEntries.Count, $mirrorPlan.SkippedCount)
-        Write-Log -Message $completedMessage -Event 'sync_completed' -Fields ([ordered]@{
+        # Delete local files only after the upload completed, the source was
+        # verified unchanged, and the state was saved. Every file in the plan
+        # was either uploaded in this run or matched an existing cloud object
+        # by MD5 during the freshly listed remote index.
+        $deleteResult = $null
+        if ($deleteUploadedLocalFiles) {
+            try {
+                $deleteResult = Remove-UploadedLocalBackupFiles -Entries $backupEntries -SourcePath $SourcePath
+                if ($deleteResult.DeletedCount -gt 0 -or $deleteResult.FailedCount -gt 0) {
+                    Write-Log -Message ("Deleted {0} uploaded local file(s) ({1} byte(s)) from '{2}'." -f $deleteResult.DeletedCount, $deleteResult.DeletedBytes, $SourcePath) -Event 'sync_log' -Fields ([ordered]@{
+                        status              = 'success'
+                        files_deleted       = $deleteResult.DeletedCount
+                        bytes_deleted       = $deleteResult.DeletedBytes
+                        files_delete_failed = $deleteResult.FailedCount
+                        source              = $SourcePath
+                        company             = $companySegment
+                    })
+                }
+                foreach ($deleteFailure in @($deleteResult.Failed)) {
+                    if ($null -eq $deleteFailure) { continue }
+                    Write-LocalLogWarning ("Could not delete uploaded local file '{0}': {1}" -f [string]$deleteFailure.Path, [string]$deleteFailure.Reason)
+                }
+                # Drop hash cache entries for files that are no longer on disk.
+                $remainingRelativePaths = New-Object System.Collections.Generic.List[string]
+                foreach ($entry in $backupEntries) {
+                    if (Test-Path -LiteralPath $entry.File.FullName -PathType Leaf) {
+                        [void]$remainingRelativePaths.Add([string]$entry.RelativePath)
+                    }
+                }
+                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths @($remainingRelativePaths.ToArray())
+            }
+            catch {
+                Write-LocalLogWarning ("Could not delete uploaded local files: {0}" -f $_.Exception.Message)
+            }
+        }
+
+        $localDeleteSummary = ''
+        if ($null -ne $deleteResult) {
+            $localDeleteSummary = ', deleted {0} local file(s)' -f $deleteResult.DeletedCount
+        }
+        $completedMessage = ("Sync completed: {0} (uploaded {1} file(s), skipped {2} unchanged{3})" -f $targetUri, $uploadEntries.Count, $mirrorPlan.SkippedCount, $localDeleteSummary)
+        $completedFields = [ordered]@{
             status         = 'success'
             files_total    = $files.Count
             files_uploaded = $uploadEntries.Count
@@ -8798,7 +9009,13 @@ elseif ($isSyncMode) {
             company        = $companySegment
             duration_ms    = (Get-SyncDurationMs)
             exit_code      = 0
-        })
+        }
+        if ($null -ne $deleteResult) {
+            $completedFields['files_deleted'] = $deleteResult.DeletedCount
+            $completedFields['bytes_deleted'] = $deleteResult.DeletedBytes
+            $completedFields['files_delete_failed'] = $deleteResult.FailedCount
+        }
+        Write-Log -Message $completedMessage -Event 'sync_completed' -Fields $completedFields
         $syncResultStatus = 'success'
         $syncResultMessage = $completedMessage
         $syncResultSnapshotUri = $targetUri

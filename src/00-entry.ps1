@@ -34,6 +34,14 @@ Modes:
     (for example FY 26-27/TDBK1800_100000-20261231-223500.001). Existing objects
     are never overwritten: files whose content (MD5) already exists in the bucket
     are skipped. No timestamped snapshot folders or completion markers are created.
+    With -DeleteUploadedFiles (or config DeleteUploadedFiles, off by default), local
+    files are permanently deleted after the upload completes (not moved to the Recycle
+    Bin) and every file is verified present in Cloud Storage (uploaded in this run or
+    matched by MD5 against an existing object).
+    Files that change during sync, files outside the source folder and files that
+    cannot be deleted are kept and reported; empty subfolders are left in place. When
+    the option is on, an empty source folder is an unchanged result (exit code 3)
+    instead of an error, so the app keeps running after cleanup.
     Sync mode is also selected automatically when sync parameters are supplied
     without -Tray. When -ResultPath is
     supplied, a JSON result (Status, Message, SnapshotUri, FileCount, CompanyName,
@@ -58,6 +66,7 @@ Tray examples:
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DryRun
+  .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json' -DeleteUploadedFiles
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Latest' -CompanyName 'Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme'
 
@@ -83,7 +92,11 @@ sync-tally-backups.state.json. Local MD5 hashes use
 sync-tally-backups.hashcache.json next to the state file (override with
 -HashCachePath). New configs default StartWithWindows to true, matching the installer's
 fresh-install setup; clear the option in Settings to disable Windows startup.
-The sync never deletes local backup files.
+The sync never deletes local backup files unless DeleteUploadedFiles is enabled in
+Settings (or -DeleteUploadedFiles is passed on the command line). Files are deleted
+only after a successful upload and after each file is confirmed in Cloud Storage
+(uploaded in this run or matched by MD5 against an existing object). Deletion is
+permanent (the Recycle Bin is not used). Folders are left in place.
 
 Bucket layout inside the bucket (default gs://langhar-tally-backup):
   <backup-folder>/<name>-<yyyyMMdd-HHmmss>.<ext>  (every uploaded file gets the
@@ -170,6 +183,8 @@ param(
     [int]$StableMinutes = 5,
 
     [switch]$DryRun,
+
+    [switch]$DeleteUploadedFiles,
 
     [string]$LogPath = '',
 
@@ -272,7 +287,7 @@ if (-not $isSyncMode -and -not $isTrayMode) {
     $syncParameterNames = @(
         'SourcePath', 'BucketUri', 'ServiceAccountJson', 'CredentialFile', 'CompanyName',
         'GcpProjectId', 'NoCloudLogging',
-        'StableMinutes', 'DryRun', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
+        'StableMinutes', 'DryRun', 'DeleteUploadedFiles', 'LogPath', 'StatePath', 'HashCachePath', 'ResultPath'
     )
     foreach ($parameterName in $syncParameterNames) {
         if ($PSBoundParameters.ContainsKey($parameterName)) {

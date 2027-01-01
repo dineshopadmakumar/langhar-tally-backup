@@ -1062,6 +1062,18 @@ function Show-SettingsDialog {
         $rowCredentials.TabIndex = 4
         Add-CardRow -Card $cardBackup -Control $rowCredentials
 
+        $chkDeleteUploaded = New-SettingsCheckBox -Palette $palette -Text 'Delete local backup files after they are uploaded' -Checked ([bool]$Config.DeleteUploadedFiles) -Margin ([System.Windows.Forms.Padding]::new(0, 4, 0, 0))
+        $chkDeleteUploaded.TabIndex = 5
+        $ui.ChkDeleteUploaded = $chkDeleteUploaded
+
+        $lblDeleteUploadedHint = New-SettingsHintLabel -Palette $palette -Text 'Only files confirmed in Cloud Storage are deleted, and deletion is permanent (not moved to the Recycle Bin). Folders are kept, and files that change during a sync stay on this PC.' -Font $hintFont -MaxWidth $cardInnerWidth -Margin ([System.Windows.Forms.Padding]::new(0, 6, 0, 0))
+        $deleteUploadedStack = New-StackPanel -Palette $palette -Controls @($chkDeleteUploaded, $lblDeleteUploadedHint)
+
+        $rowDeleteUploaded = New-FieldRow -Palette $palette -LabelText 'After upload' -Control $deleteUploadedStack
+        $rowDeleteUploaded.Margin = [System.Windows.Forms.Padding]::new(0)
+        $rowDeleteUploaded.TabIndex = 5
+        Add-CardRow -Card $cardBackup -Control $rowDeleteUploaded
+
         $txtSource.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         $txtBucket.Add_TextChanged({ Update-DestinationLabel -Ui $script:SettingsUi })
         Add-CardRow -Card $bodyLayout -Control $cardBackup
@@ -1165,6 +1177,7 @@ function Show-SettingsDialog {
         $tips.SetToolTip($btnBrowseServiceAccount, 'Select a Google Cloud service account key or gcloud ADC JSON file.')
         $tips.SetToolTip($chkCloudLogging, 'Write each sync run to Google Cloud Logging under the "tally-backup" log. Requires the Logs Writer role (roles/logging.logWriter).')
         $tips.SetToolTip($txtGcpProjectId, 'Google Cloud project ID used for Cloud Logging. Leave blank to read it from the service account key or ADC quota project.')
+        $tips.SetToolTip($chkDeleteUploaded, 'Permanently delete each local backup file after it is confirmed in Cloud Storage (not moved to the Recycle Bin). Folders are kept, and files that cannot be deleted stay on this PC.')
 
         [void]$form.Controls.Add($bodyPanel)
         [void]$form.Controls.Add($headerPanel)
@@ -1347,6 +1360,7 @@ function Show-SettingsDialog {
                 StartWithWindows    = [bool]$currentUi.ChkStartup.Checked
                 ShowNotifications   = [bool]$currentUi.ChkNotify.Checked
                 AutoUpdate          = [bool]$currentUi.ChkAutoUpdate.Checked
+                DeleteUploadedFiles = [bool]$currentUi.ChkDeleteUploaded.Checked
             }
 
             try {
@@ -1683,6 +1697,9 @@ function Start-SyncRun {
     }
     if (-not [bool]$script:Config.CloudLoggingEnabled) {
         $arguments += '-NoCloudLogging'
+    }
+    if ([bool]$script:Config.DeleteUploadedFiles) {
+        $arguments += '-DeleteUploadedFiles'
     }
     $arguments += @(
         '-StableMinutes', [string][int]$script:Config.StableMinutes,

@@ -64,6 +64,7 @@ function Get-DefaultConfig {
         StartWithWindows    = $true
         ShowNotifications   = $true
         AutoUpdate          = $true
+        DeleteUploadedFiles = $false
     }
 }
 
@@ -194,6 +195,9 @@ function Read-ConfigFromPath {
         }
         if ($null -ne $loaded.AutoUpdate) {
             $config.AutoUpdate = [bool]$loaded.AutoUpdate
+        }
+        if ($null -ne $loaded.DeleteUploadedFiles) {
+            $config.DeleteUploadedFiles = [bool]$loaded.DeleteUploadedFiles
         }
     }
     catch {

@@ -5,11 +5,20 @@ accounting backup folders to Google Cloud Storage.
 
 - **Tray app** — runs scheduled syncs, shows status and failure notifications,
   and opens the Settings dialog (source folder, bucket, credentials, sync
-  interval, pause, start with Windows).
+  interval, pause, start with Windows, delete local files after upload).
 - **Sync engine** — mirrors the source folder structure into the bucket and
   uploads files under a timestamped version name; existing objects are never
   overwritten. See the comment-based help at the top of
   `Tally-Backup.ps1` for the full behaviour, Cloud Logging events and exit codes.
+- **Delete uploaded files from this PC** — optional cleanup (Settings →
+  **Delete local backup files after they are uploaded**, config
+  `DeleteUploadedFiles`, CLI `-DeleteUploadedFiles`, off by default). Files are
+  deleted only after the upload succeeds and every file is confirmed in Cloud
+  Storage (uploaded in this run or matched by MD5 against an existing object).
+  Deletion is permanent: files are not moved to the Recycle Bin. Folders are
+  kept, and files that change during a sync or cannot be deleted stay on the PC;
+  the next sync retries them. An empty backup folder is treated as unchanged
+  (exit code 3) while the option is on.
 
 ## Install (Windows)
 

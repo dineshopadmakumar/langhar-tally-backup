@@ -8,5 +8,6 @@
   "SyncIntervalMinutes": 15,
   "StartWithWindows": true,
   "ShowNotifications": true,
-  "AutoUpdate": true
+  "AutoUpdate": true,
+  "DeleteUploadedFiles": false
 }
