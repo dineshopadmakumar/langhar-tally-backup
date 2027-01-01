@@ -43,6 +43,7 @@ BeforeAll {
         'Get-LocalMd5CacheEntry',
         'Get-LocalHashForPlanEntry',
         'Get-VersionedFileName',
+        'Join-GcsObjectName',
         'Get-VersionNameParts',
         'Get-VersionedLeafObjectName',
         'Get-VersionedObjectNames',
