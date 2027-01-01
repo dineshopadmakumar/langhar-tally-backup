@@ -798,7 +798,7 @@ Describe 'Derived worker scripts' {
             $defs[$definition.Name] = $definition
         }
 
-        foreach ($builderName in @('Get-GcsLargeUploadBootstrapScript', 'Get-CloudLogFlushWorkerScript')) {
+        foreach ($builderName in @('Get-GcsLargeUploadBootstrapScript')) {
             $builderDefinition = $defs[$builderName]
             ($null -ne $builderDefinition) | Should -Be $true
             $assignment = $builderDefinition.Body.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$functionNames' }, $true) | Select-Object -First 1

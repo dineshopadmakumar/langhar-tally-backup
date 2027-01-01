@@ -1219,8 +1219,8 @@ function Get-LocalMd5CacheHashCandidates {
         if ($entry.PSObject.Properties['FileName'] -and $entry.FileName) {
             $fileName = [string]$entry.FileName
         }
-        if ($folderPath -and $fileName) {
-            $baseObjectName = '{0}/{1}' -f $folderPath, $fileName
+        if ($fileName) {
+            $baseObjectName = Join-GcsObjectName -FolderPath $folderPath -FileName $fileName
         }
         [void]$candidates.Add([pscustomobject]@{
             RelativePath   = $relativePath
@@ -1549,11 +1549,8 @@ function Add-GcsExistingObjects {
     $encodedBucket = [Uri]::EscapeDataString($Bucket)
     $seenPrefixes = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::Ordinal)
     foreach ($prefixValue in $Prefixes) {
-        $prefix = ([string]$prefixValue).TrimEnd('/')
-        if (-not $prefix) {
-            continue
-        }
-        $prefixWithSlash = $prefix + '/'
+        $prefix = ([string]$prefixValue).Trim([char[]]@('/'))
+        $prefixWithSlash = if ($prefix) { $prefix + '/' } else { '' }
         if (-not $seenPrefixes.Add($prefixWithSlash)) {
             continue
         }
@@ -1565,6 +1562,10 @@ function Add-GcsExistingObjects {
                 throw ("Too many object listing pages under '{0}'." -f $prefixWithSlash)
             }
             $query = 'prefix={0}&fields={1}' -f [Uri]::EscapeDataString($prefixWithSlash), [Uri]::EscapeDataString('items(name,md5Hash,size),nextPageToken')
+            if (-not $prefix) {
+                # Bucket-root files: list only top-level objects, not every folder.
+                $query += '&delimiter=' + [Uri]::EscapeDataString('/')
+            }
             if ($pageToken) {
                 $query += '&pageToken={0}' -f [Uri]::EscapeDataString($pageToken)
             }
@@ -1694,7 +1695,7 @@ function New-GcsMirrorUploadPlan {
                     $hashNeeded = $true
                     break
                 }
-                if ($candidate.FolderPath -and $candidate.FileName) {
+                if ($candidate.FileName) {
                     $candidateFolderPath = [string]$candidate.FolderPath
                     $candidateLeaves = $null
                     if ($existingSortedLeafsByFolder.ContainsKey($candidateFolderPath)) {
@@ -1736,7 +1737,7 @@ function New-GcsMirrorUploadPlan {
             $relativePath = [string]$entry.RelativePath
         }
         $entryFolderPath = [string]$entry.FolderPath
-        $baseObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+        $baseObjectName = Join-GcsObjectName -FolderPath $entryFolderPath -FileName ([string]$entry.FileName)
         $hasBaseObject = $existing.ContainsKey($baseObjectName)
         $localHash = $null
         if ($hasBaseObject) {
@@ -1799,7 +1800,7 @@ function New-GcsMirrorUploadPlan {
         $versionSuffix = $VersionTimestamp
         while ($true) {
             $candidateName = Get-VersionedFileName -FileName $entry.FileName -VersionSuffix $versionSuffix
-            $candidateObjectName = '{0}/{1}' -f $entry.FolderPath, $candidateName
+            $candidateObjectName = Join-GcsObjectName -FolderPath ([string]$entry.FolderPath) -FileName $candidateName
             if (-not $existing.ContainsKey($candidateObjectName)) {
                 break
             }
@@ -1863,7 +1864,7 @@ function Send-GcsUploadBatch {
     $smallItems = New-Object System.Collections.Generic.List[object]
     $largeItems = New-Object System.Collections.Generic.List[object]
     foreach ($entry in $Entries) {
-        $objectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+        $objectName = Join-GcsObjectName -FolderPath ([string]$entry.FolderPath) -FileName ([string]$entry.FileName)
         $relativePath = ''
         if ($entry.PSObject.Properties['RelativePath'] -and $entry.RelativePath) {
             $relativePath = [string]$entry.RelativePath

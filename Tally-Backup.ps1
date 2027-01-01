@@ -621,6 +621,51 @@ function Get-CompanySegmentFromSourcePath {
     return (ConvertTo-CompanyPathSegment -Name $leaf)
 }
 
+function Get-BackupMirrorFolderPath {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath,
+        [AllowEmptyString()][string]$SourceLeaf = '',
+        [bool]$FilesInSubfolders = $false,
+        [AllowEmptyString()][string]$BucketFolderPrefix = ''
+    )
+
+    $normalized = $RelativePath.Replace('\', '/').TrimStart([char[]]@('/'))
+    $lastSlash = $normalized.LastIndexOf('/')
+    if ($lastSlash -ge 0) {
+        $folderPath = $normalized.Substring(0, $lastSlash).Trim('/')
+    }
+    elseif ($FilesInSubfolders) {
+        # The source folder contains backup subfolders (for example FY 26-27),
+        # so a file sitting directly in the source root is mirrored at the
+        # bucket root instead of getting the source folder's name as a folder.
+        $folderPath = ''
+    }
+    else {
+        $folderPath = $SourceLeaf
+    }
+    $prefix = $BucketFolderPrefix.Trim([char[]]@('/'))
+    if ($prefix) {
+        if ($folderPath) {
+            return ('{0}/{1}' -f $prefix, $folderPath)
+        }
+        return $prefix
+    }
+    return $folderPath
+}
+
+function Join-GcsObjectName {
+    param(
+        [AllowEmptyString()][string]$FolderPath = '',
+        [Parameter(Mandatory = $true)][string]$FileName
+    )
+
+    $folder = $FolderPath.Trim([char[]]@('/'))
+    if ($folder) {
+        return ('{0}/{1}' -f $folder, $FileName)
+    }
+    return $FileName
+}
+
 function Update-DestinationLabel {
     param([hashtable]$Ui)
 
@@ -3751,8 +3796,8 @@ function Get-LocalMd5CacheHashCandidates {
         if ($entry.PSObject.Properties['FileName'] -and $entry.FileName) {
             $fileName = [string]$entry.FileName
         }
-        if ($folderPath -and $fileName) {
-            $baseObjectName = '{0}/{1}' -f $folderPath, $fileName
+        if ($fileName) {
+            $baseObjectName = Join-GcsObjectName -FolderPath $folderPath -FileName $fileName
         }
         [void]$candidates.Add([pscustomobject]@{
             RelativePath   = $relativePath
@@ -4081,11 +4126,8 @@ function Add-GcsExistingObjects {
     $encodedBucket = [Uri]::EscapeDataString($Bucket)
     $seenPrefixes = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::Ordinal)
     foreach ($prefixValue in $Prefixes) {
-        $prefix = ([string]$prefixValue).TrimEnd('/')
-        if (-not $prefix) {
-            continue
-        }
-        $prefixWithSlash = $prefix + '/'
+        $prefix = ([string]$prefixValue).Trim([char[]]@('/'))
+        $prefixWithSlash = if ($prefix) { $prefix + '/' } else { '' }
         if (-not $seenPrefixes.Add($prefixWithSlash)) {
             continue
         }
@@ -4097,6 +4139,10 @@ function Add-GcsExistingObjects {
                 throw ("Too many object listing pages under '{0}'." -f $prefixWithSlash)
             }
             $query = 'prefix={0}&fields={1}' -f [Uri]::EscapeDataString($prefixWithSlash), [Uri]::EscapeDataString('items(name,md5Hash,size),nextPageToken')
+            if (-not $prefix) {
+                # Bucket-root files: list only top-level objects, not every folder.
+                $query += '&delimiter=' + [Uri]::EscapeDataString('/')
+            }
             if ($pageToken) {
                 $query += '&pageToken={0}' -f [Uri]::EscapeDataString($pageToken)
             }
@@ -4226,7 +4272,7 @@ function New-GcsMirrorUploadPlan {
                     $hashNeeded = $true
                     break
                 }
-                if ($candidate.FolderPath -and $candidate.FileName) {
+                if ($candidate.FileName) {
                     $candidateFolderPath = [string]$candidate.FolderPath
                     $candidateLeaves = $null
                     if ($existingSortedLeafsByFolder.ContainsKey($candidateFolderPath)) {
@@ -4268,7 +4314,7 @@ function New-GcsMirrorUploadPlan {
             $relativePath = [string]$entry.RelativePath
         }
         $entryFolderPath = [string]$entry.FolderPath
-        $baseObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+        $baseObjectName = Join-GcsObjectName -FolderPath $entryFolderPath -FileName ([string]$entry.FileName)
         $hasBaseObject = $existing.ContainsKey($baseObjectName)
         $localHash = $null
         if ($hasBaseObject) {
@@ -4331,7 +4377,7 @@ function New-GcsMirrorUploadPlan {
         $versionSuffix = $VersionTimestamp
         while ($true) {
             $candidateName = Get-VersionedFileName -FileName $entry.FileName -VersionSuffix $versionSuffix
-            $candidateObjectName = '{0}/{1}' -f $entry.FolderPath, $candidateName
+            $candidateObjectName = Join-GcsObjectName -FolderPath ([string]$entry.FolderPath) -FileName $candidateName
             if (-not $existing.ContainsKey($candidateObjectName)) {
                 break
             }
@@ -4395,7 +4441,7 @@ function Send-GcsUploadBatch {
     $smallItems = New-Object System.Collections.Generic.List[object]
     $largeItems = New-Object System.Collections.Generic.List[object]
     foreach ($entry in $Entries) {
-        $objectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+        $objectName = Join-GcsObjectName -FolderPath ([string]$entry.FolderPath) -FileName ([string]$entry.FileName)
         $relativePath = ''
         if ($entry.PSObject.Properties['RelativePath'] -and $entry.RelativePath) {
             $relativePath = [string]$entry.RelativePath
@@ -5183,7 +5229,6 @@ function Start-CloudLoggingFlushProcess {
     }
 
     $jobPath = ''
-    $workerScriptPath = ''
     try {
         $deadlineUtc = [DateTime]::UtcNow.AddSeconds([Math]::Max(1, [int]$script:CloudLogFlushBudgetSeconds))
         $credentialKind = ''
@@ -5206,29 +5251,19 @@ function Start-CloudLoggingFlushProcess {
         $jobPath = Join-Path $tempRoot ('tally-backup-cloudlog-{0}.json' -f [guid]::NewGuid().ToString('N'))
         Write-AtomicTextFile -Path $jobPath -Content $jobJson
 
-        # Run the flush from a tiny generated script that only carries the
-        # helper functions it needs instead of re-parsing the full app script.
-        $workerScriptPath = Join-Path $tempRoot ('tally-backup-cloudflush-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
-        Write-AtomicTextFile -Path $workerScriptPath -Content (Get-CloudLogFlushWorkerScript)
-
+        # Run the flush from the installed script's internal worker mode.
         $workerArguments = @(
             '-NoProfile',
             '-NonInteractive',
-            '-ExecutionPolicy', 'Bypass'
-        )
-        if ($env:OS -eq 'Windows_NT') {
-            $workerArguments += @('-WindowStyle', 'Hidden')
-        }
-        $workerArguments += @(
-            '-File', (ConvertTo-QuotedArgument $workerScriptPath),
-            '-JobPath', (ConvertTo-QuotedArgument $jobPath)
+            '-ExecutionPolicy', 'Bypass',
+            '-File', (ConvertTo-QuotedArgument $script:ScriptPath),
+            '-CloudLogFlushFile', (ConvertTo-QuotedArgument $jobPath)
         )
         $startInfo = New-Object System.Diagnostics.ProcessStartInfo
         $startInfo.FileName = Get-PowerShellExecutable -ForCurrentHost
         $startInfo.Arguments = ($workerArguments -join ' ')
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
-        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
         $startInfo.WorkingDirectory = $script:AppDir
         # Detach the worker's standard handles so a caller capturing this
         # process's output does not wait for the background flush to finish.
@@ -5257,9 +5292,6 @@ function Start-CloudLoggingFlushProcess {
     catch {
         if ($jobPath -and (Test-Path -LiteralPath $jobPath)) {
             try { Remove-Item -LiteralPath $jobPath -Force -ErrorAction SilentlyContinue } catch { }
-        }
-        if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {
-            try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }
         }
         Write-LocalLogWarning ('Could not start cloud logging flush worker: {0}' -f $_.Exception.Message)
     }
@@ -5372,81 +5404,6 @@ function Invoke-CloudLogFlushWorkerJob {
             $script:GcsHttpClient = $null
         }
     }
-}
-
-function Get-CloudLogFlushWorkerScript {
-    # Emit only the helper functions the flush worker calls (and their
-    # dependencies) so it does not parse the whole Tally-Backup.ps1.
-    $functionNames = @(
-        'Invoke-CloudLogFlushWorkerJob',
-        'Add-CloudLogBufferEntry',
-        'Add-LocalLogLine',
-        'ConvertFrom-DerIntegerBytes',
-        'ConvertFrom-PemPrivateKey',
-        'ConvertFrom-Pkcs1PrivateKey',
-        'ConvertFrom-Pkcs8PrivateKey',
-        'ConvertTo-Base64Url',
-        'ConvertTo-CloudLogLabelValue',
-        'Get-ApiErrorInfo',
-        'Get-AuthToken',
-        'Get-CloudLogEventName',
-        'Get-CloudLogFlushRemainingSeconds',
-        'Get-FullPath',
-        'Get-GcsHttpClient',
-        'Get-HttpResponseErrorInfo',
-        'Get-JwtSignatureBytes',
-        'Get-MetadataHttpClient',
-        'Get-MetadataServerHost',
-        'Get-MetadataServerToken',
-        'Get-MetadataServerTokenUri',
-        'Get-PaddedBytes',
-        'Get-ResponseHeaderValue',
-        'Get-RetryDelaySeconds',
-        'Initialize-LogFile',
-        'Invoke-CloudLoggingFlush',
-        'Invoke-HttpClientRequest',
-        'Invoke-OAuthTokenRequest',
-        'New-HttpErrorInfo',
-        'Read-AuthorizedUserCredential',
-        'Read-DerElement',
-        'Read-GoogleCredential',
-        'Read-HttpResponseText',
-        'Read-ServiceAccount',
-        'Send-CloudLogEntries',
-        'Test-TransientStatusCode',
-        'Write-LocalLogWarning',
-        'Write-Log'
-    )
-    $builder = New-Object System.Text.StringBuilder
-    [void]$builder.AppendLine('param([Parameter(Mandatory = $true)][string]$JobPath)')
-    [void]$builder.AppendLine('$ProgressPreference = ''SilentlyContinue''')
-    foreach ($name in $functionNames) {
-        $command = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
-        if ($null -eq $command) {
-            continue
-        }
-        $definitionText = ([string]$command.Definition).Replace('$script:', '$global:')
-        if ($definitionText -match '^\s*function\s+') {
-            $definitionText = [regex]::Replace($definitionText, '^(\s*function\s+)', '${1}global:')
-            [void]$builder.AppendLine($definitionText)
-        }
-        else {
-            [void]$builder.AppendLine(('function global:{0} {{' -f $name))
-            [void]$builder.AppendLine($definitionText)
-            [void]$builder.AppendLine('}')
-        }
-        [void]$builder.AppendLine()
-    }
-    [void]$builder.AppendLine('$workerScriptPath = $PSCommandPath')
-    [void]$builder.AppendLine('try {')
-    [void]$builder.AppendLine('    Invoke-CloudLogFlushWorkerJob -JobPath $JobPath')
-    [void]$builder.AppendLine('}')
-    [void]$builder.AppendLine('finally {')
-    [void]$builder.AppendLine('    if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {')
-    [void]$builder.AppendLine('        try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }')
-    [void]$builder.AppendLine('    }')
-    [void]$builder.AppendLine('}')
-    return $builder.ToString()
 }
 # ===== src/45-update.ps1 =====
 
@@ -5899,6 +5856,26 @@ function Start-UpdateDownload {
     }
 }
 
+function Get-UpdateDownloadDirectory {
+    $localAppData = [string]$env:LOCALAPPDATA
+    $base = ''
+    if ($localAppData -and $localAppData.Trim()) {
+        $base = Join-Path $localAppData.Trim() 'Tally Backup\updates'
+    }
+    else {
+        $base = Join-Path ([System.IO.Path]::GetTempPath()) 'Tally Backup updates'
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) {
+            New-Item -ItemType Directory -Path $base -Force | Out-Null
+        }
+        return $base
+    }
+    catch {
+        return [System.IO.Path]::GetTempPath()
+    }
+}
+
 function Complete-UpdateDownload {
     $context = $script:UpdateDownloadContext
     if ($null -eq $context) {
@@ -5957,7 +5934,7 @@ function Complete-UpdateDownload {
     }
 
     try {
-        $installerPath = Join-Path ([System.IO.Path]::GetTempPath()) ('Tally-Backup-Setup-{0}.exe' -f $info.Version)
+        $installerPath = Join-Path (Get-UpdateDownloadDirectory) ('Tally-Backup-Setup-{0}.exe' -f $info.Version)
         if (Test-Path -LiteralPath $installerPath -PathType Leaf) {
             Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
         }
@@ -6066,118 +6043,6 @@ function Handle-UpdateCheckResult {
     }
 }
 
-function Get-UpdateInstallHelperScript {
-    return @'
-param(
-    [Parameter(Mandatory = $true)][string]$InstallerPath,
-    [Parameter(Mandatory = $true)][string]$TrayScriptPath,
-    [Parameter(Mandatory = $true)][string]$PowerShellPath,
-    [Parameter(Mandatory = $true)][int]$TrayPid,
-    [Parameter(Mandatory = $true)][string]$MarkerPath,
-    [Parameter(Mandatory = $true)][string]$Version,
-    [string]$PreviousVersion = '',
-    [string]$ConfigPath = ''
-)
-
-$ErrorActionPreference = 'Continue'
-
-# Wait for the tray process to exit so the installer can replace its files.
-$deadline = (Get-Date).AddSeconds(60)
-while ((Get-Date) -lt $deadline) {
-    $stillRunning = $false
-    try {
-        $trayProcess = [System.Diagnostics.Process]::GetProcessById($TrayPid)
-        if ($trayProcess -and -not $trayProcess.HasExited) {
-            $stillRunning = $true
-        }
-    }
-    catch {
-        $stillRunning = $false
-    }
-    if (-not $stillRunning) {
-        break
-    }
-    Start-Sleep -Milliseconds 250
-}
-
-$exitCode = -1
-$errorMessage = ''
-try {
-    $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
-    $installProcess = Start-Process -FilePath $InstallerPath -ArgumentList $installerArgs -Wait -PassThru
-    if ($installProcess) {
-        $exitCode = [int]$installProcess.ExitCode
-    }
-}
-catch {
-    $errorMessage = $_.Exception.Message
-    $exitCode = -1
-}
-$installed = ($exitCode -eq 0 -or $exitCode -eq 3010)
-if (-not $installed -and -not $errorMessage) {
-    $errorMessage = ('The installer exited with code {0}.' -f $exitCode)
-}
-if ($installed) {
-    $installedScriptText = ''
-    try {
-        $installedScriptText = Get-Content -LiteralPath $TrayScriptPath -Raw -Encoding UTF8 -ErrorAction Stop
-    }
-    catch {
-        $installedScriptText = ''
-    }
-    $versionMarker = "`$script:AppVersion = '$Version'"
-    if (-not $installedScriptText -or $installedScriptText.IndexOf($versionMarker, [System.StringComparison]::Ordinal) -lt 0) {
-        $installed = $false
-        if (-not $errorMessage) {
-            $errorMessage = ('The installed script does not report version {0}.' -f $Version)
-        }
-    }
-}
-
-try {
-    $marker = [ordered]@{
-        Version         = $Version
-        PreviousVersion = $PreviousVersion
-        Installed       = [bool]$installed
-        ExitCode        = [int]$exitCode
-        Error           = [string]$errorMessage
-        TimestampUtc    = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
-    }
-    $json = $marker | ConvertTo-Json -Depth 3
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($MarkerPath, $json, $utf8NoBom)
-}
-catch { }
-
-if ($installed) {
-    try {
-        if (Test-Path -LiteralPath $InstallerPath -PathType Leaf) {
-            Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
-        }
-    }
-    catch { }
-}
-
-if (Test-Path -LiteralPath $TrayScriptPath -PathType Leaf) {
-    $escapedScript = $TrayScriptPath.Replace('"', '\"')
-    $trayArgs = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $escapedScript + '" -Tray'
-    if ($ConfigPath -and $ConfigPath.Trim()) {
-        $escapedConfig = $ConfigPath.Replace('"', '\"')
-        $trayArgs += ' -ConfigPath "' + $escapedConfig + '"'
-    }
-    try {
-        Start-Process -FilePath $PowerShellPath -ArgumentList $trayArgs -WindowStyle Hidden
-    }
-    catch { }
-}
-
-try {
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-}
-catch { }
-'@
-}
-
 function Invoke-UpdateInstall {
     param([Parameter(Mandatory = $true)]$Pending)
 
@@ -6199,28 +6064,17 @@ function Invoke-UpdateInstall {
     $script:UpdatingVersion = $version
     Update-TrayUi
 
-    $helperPath = ''
+    $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
     try {
-        $helperPath = Join-Path ([System.IO.Path]::GetTempPath()) ('TallyBackupUpdate-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
-        Write-AtomicTextFile -Path $helperPath -Content (Get-UpdateInstallHelperScript)
-        $markerPath = Join-Path $script:AppDir $script:UpdateMarkerFileName
-        $psExe = Get-PowerShellExecutable
-        $arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File {0} -InstallerPath {1} -TrayScriptPath {2} -PowerShellPath {3} -TrayPid {4} -MarkerPath {5} -Version {6} -PreviousVersion {7}' -f (ConvertTo-QuotedArgument $helperPath), (ConvertTo-QuotedArgument ([string]$Pending.InstallerPath)), (ConvertTo-QuotedArgument ([string]$script:ScriptPath)), (ConvertTo-QuotedArgument ([string]$psExe)), $PID, (ConvertTo-QuotedArgument $markerPath), (ConvertTo-QuotedArgument $version), (ConvertTo-QuotedArgument ([string]$script:AppVersion))
-        if ($script:ConfigPath -and $script:ConfigPath.Trim()) {
-            $arguments += (' -ConfigPath {0}' -f (ConvertTo-QuotedArgument ([string]$script:ConfigPath)))
-        }
-        $helperProcess = Start-Process -FilePath $psExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
-        if ($null -eq $helperProcess) {
-            throw 'The update helper could not be started.'
+        $installerProcess = Start-Process -FilePath ([string]$Pending.InstallerPath) -ArgumentList $installerArgs -PassThru
+        if ($null -eq $installerProcess) {
+            throw 'The update installer could not be started.'
         }
     }
     catch {
-        if ($helperPath) {
-            try { Remove-Item -LiteralPath $helperPath -Force -ErrorAction SilentlyContinue } catch { }
-        }
         # Do not leave the ready pending installer in place: Update-TrayUpdateState
         # retries a ready pending install on every timer tick, which would turn
-        # a persistent helper-launch failure into a once-per-second retry loop.
+        # a persistent launch failure into a once-per-second retry loop.
         $failedInstallerPath = ''
         if ($Pending -and (Test-HasProperty -InputObject $Pending -Name 'InstallerPath')) {
             $failedInstallerPath = [string]$Pending.InstallerPath
@@ -6238,6 +6092,17 @@ function Invoke-UpdateInstall {
         Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Could not start the update installer. ' + $_.Exception.Message) -IsError
         Update-TrayUi
         return
+    }
+
+    # Wait for the installer's stop-tray helper to signal the tray restart
+    # event before closing. The installer records that the tray was running
+    # from that handshake and starts it again after installing; exiting
+    # immediately could make the installer think no tray was running.
+    if ($script:RestartEvent) {
+        try { [void]$script:RestartEvent.WaitOne(30000) } catch { }
+    }
+    else {
+        Start-Sleep -Milliseconds 1500
     }
 
     $script:PendingUpdateInstall = $null
@@ -6372,38 +6237,52 @@ function Complete-UpdateMarkerNotification {
 function Remove-StaleUpdateTempFiles {
     param([double]$MinimumAgeHours = 24)
 
+    $directories = New-Object System.Collections.Generic.List[string]
     $tempDir = ''
-    try { $tempDir = [System.IO.Path]::GetTempPath() } catch { return }
-    if (-not $tempDir) {
-        return
+    try { $tempDir = [System.IO.Path]::GetTempPath() } catch { $tempDir = '' }
+    if ($tempDir) {
+        [void]$directories.Add($tempDir)
+    }
+    $updateDir = ''
+    try {
+        $localAppData = [string]$env:LOCALAPPDATA
+        if ($localAppData -and $localAppData.Trim()) {
+            $updateDir = Join-Path $localAppData.Trim() 'Tally Backup\updates'
+        }
+    }
+    catch { $updateDir = '' }
+    if ($updateDir -and ($directories -notcontains $updateDir) -and (Test-Path -LiteralPath $updateDir -PathType Container)) {
+        [void]$directories.Add($updateDir)
     }
     $cutoff = [DateTime]::UtcNow.AddHours(-1 * [Math]::Max(1, $MinimumAgeHours))
     $pendingPath = ''
     if ($script:PendingUpdateInstall -and (Test-HasProperty -InputObject $script:PendingUpdateInstall -Name 'InstallerPath')) {
         $pendingPath = [string]$script:PendingUpdateInstall.InstallerPath
     }
-    foreach ($pattern in @('Tally-Backup-Setup-*.exe', 'TallyBackupUpdate-*.ps1')) {
-        $files = @()
-        try {
-            $files = @(Get-ChildItem -LiteralPath $tempDir -Filter $pattern -File -ErrorAction SilentlyContinue)
-        }
-        catch {
+    foreach ($directory in $directories) {
+        foreach ($pattern in @('Tally-Backup-Setup-*.exe', 'TallyBackupUpdate-*.ps1')) {
             $files = @()
-        }
-        foreach ($file in $files) {
-            if ($null -eq $file) {
-                continue
-            }
-            if ($pendingPath -and $file.FullName.Trim() -ieq $pendingPath.Trim()) {
-                continue
-            }
             try {
-                if ($file.LastWriteTimeUtc -gt $cutoff) {
+                $files = @(Get-ChildItem -LiteralPath $directory -Filter $pattern -File -ErrorAction SilentlyContinue)
+            }
+            catch {
+                $files = @()
+            }
+            foreach ($file in $files) {
+                if ($null -eq $file) {
                     continue
                 }
-                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+                if ($pendingPath -and $file.FullName.Trim() -ieq $pendingPath.Trim()) {
+                    continue
+                }
+                try {
+                    if ($file.LastWriteTimeUtc -gt $cutoff) {
+                        continue
+                    }
+                    Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+                }
+                catch { }
             }
-            catch { }
         }
     }
 }
@@ -8792,27 +8671,33 @@ elseif ($isSyncMode) {
         }
         $syncResultFileCount = $files.Count
 
-        # Mirror the folder structure below the source path (for example
-        # "FY 26-27") directly into the bucket instead of adding a separate
-        # company or snapshot segment in front of it.
+        # Mirror every folder below the source path directly into the bucket
+        # instead of adding the source folder's own name in front of it. When
+        # files sit directly in the source folder and no backup subfolders
+        # exist, the source folder's name is used as the bucket folder.
         $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
         $sourceLeaf = Split-Path -Leaf $sourceRoot
+        $relativePaths = New-Object 'System.Collections.Generic.Dictionary[string,string]' -ArgumentList ([System.StringComparer]::Ordinal)
+        $filesInSubfolders = $false
+        foreach ($file in $files) {
+            $relativePath = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+            $relativePaths[$file.FullName] = $relativePath
+            if ($relativePath.IndexOf('/') -ge 0) {
+                $filesInSubfolders = $true
+            }
+        }
         $backupEntries = New-Object System.Collections.Generic.List[object]
         $uploadFolders = New-Object System.Collections.Generic.List[string]
         $uploadFoldersSeen = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($file in $files) {
-            $relativePath = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+            $relativePath = [string]$relativePaths[$file.FullName]
+            $folderPath = Get-BackupMirrorFolderPath -RelativePath $relativePath -SourceLeaf $sourceLeaf -FilesInSubfolders $filesInSubfolders -BucketFolderPrefix $bucketFolderPrefix
             $lastSlash = $relativePath.LastIndexOf('/')
             if ($lastSlash -ge 0) {
-                $folderPath = $relativePath.Substring(0, $lastSlash).Trim('/')
                 $fileName = $relativePath.Substring($lastSlash + 1)
             }
             else {
-                $folderPath = $sourceLeaf
                 $fileName = $relativePath
-            }
-            if ($bucketFolderPrefix) {
-                $folderPath = '{0}/{1}' -f $bucketFolderPrefix, $folderPath
             }
             [void]$backupEntries.Add([pscustomobject]@{
                 File         = $file
@@ -8825,8 +8710,9 @@ elseif ($isSyncMode) {
             }
         }
 
-        $uploadRootPrefix = if ($uploadFolders.Count -eq 1) { $uploadFolders[0] } else { $companyPrefix }
-        $backupUriBase = 'gs://{0}/{1}' -f $bucketName, $uploadRootPrefix
+        $folderLabels = @($uploadFolders | ForEach-Object { if ($_) { $_ } else { '<bucket root>' } })
+        $uploadRootPrefix = if ($uploadFoldersSeen.Contains('')) { '' } elseif ($uploadFolders.Count -eq 1) { $uploadFolders[0] } else { $companyPrefix }
+        $backupUriBase = if ($uploadRootPrefix) { 'gs://{0}/{1}' -f $bucketName, $uploadRootPrefix } else { 'gs://{0}' -f $bucketName }
         $destinationKey = $backupUriBase
         $sortedUploadFolders = @($uploadFolders | Sort-Object)
         $sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -8850,7 +8736,7 @@ elseif ($isSyncMode) {
             finally {
                 Save-LocalMd5Cache -Path $script:HashCachePath -Cache $dryRunHashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
             }
-            $dryRunUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
+            $dryRunUris = @($uploadFolders | ForEach-Object { if ($_) { 'gs://{0}/{1}' -f $bucketName, $_ } else { 'gs://{0}' -f $bucketName } })
             $dryRunUri = $dryRunUris[0]
             $dryRunMessage = ("DRY-RUN: would upload {0} file(s) from '{1}' to '{2}' ({3} already in Cloud Storage will be skipped)." -f $dryRunPlan.UploadEntries.Count, $SourcePath, ($dryRunUris -join ', '), $dryRunPlan.SkippedCount)
             Write-Log -Message $dryRunMessage -Event 'sync_dry_run' -Fields ([ordered]@{
@@ -8860,6 +8746,7 @@ elseif ($isSyncMode) {
                 files_skipped   = $dryRunPlan.SkippedCount
                 new_versions    = $dryRunPlan.NewVersionCount
                 folders         = $uploadFolders.Count
+                folder_paths    = ($folderLabels -join ', ')
                 source          = $SourcePath
                 destination     = ($dryRunUris -join ', ')
                 company         = $companySegment
@@ -8868,7 +8755,7 @@ elseif ($isSyncMode) {
             })
             Write-Log ("DRY-RUN: plan for company '{0}', {1} folder(s), {2} file(s), {3} new version(s)." -f $companySegment, $uploadFolders.Count, $files.Count, $dryRunPlan.NewVersionCount)
             foreach ($entry in $dryRunPlan.UploadEntries) {
-                $dryObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+                $dryObjectName = Join-GcsObjectName -FolderPath $entry.FolderPath -FileName $entry.FileName
                 Write-Log ("DRY-RUN: upload '{0}' -> gs://{1}/{2}" -f $entry.File.FullName, $bucketName, $dryObjectName)
             }
             if ($deleteUploadedLocalFiles) {
@@ -9027,15 +8914,15 @@ elseif ($isSyncMode) {
             }
         }
 
-        Write-Log -Message ("Syncing backup folder(s) '{0}' to {1}." -f (@($uploadFolders) -join "', '"), $backupUriBase) -Event 'sync_started' -Fields ([ordered]@{
+        Write-Log -Message ("Syncing backup folder(s) '{0}' to {1}." -f ($folderLabels -join "', '"), $backupUriBase) -Event 'sync_started' -Fields ([ordered]@{
             status      = 'running'
             source      = $SourcePath
             destination = $backupUriBase
             company     = $companySegment
-            folders     = (@($uploadFolders) -join ', ')
+            folders     = ($folderLabels -join ', ')
         })
 
-        $targetUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
+        $targetUris = @($uploadFolders | ForEach-Object { if ($_) { 'gs://{0}/{1}' -f $bucketName, $_ } else { 'gs://{0}' -f $bucketName } })
         $targetUri = $targetUris[0]
 
         $hashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope

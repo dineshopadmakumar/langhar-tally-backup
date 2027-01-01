@@ -309,6 +309,51 @@ function Get-CompanySegmentFromSourcePath {
     return (ConvertTo-CompanyPathSegment -Name $leaf)
 }
 
+function Get-BackupMirrorFolderPath {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativePath,
+        [AllowEmptyString()][string]$SourceLeaf = '',
+        [bool]$FilesInSubfolders = $false,
+        [AllowEmptyString()][string]$BucketFolderPrefix = ''
+    )
+
+    $normalized = $RelativePath.Replace('\', '/').TrimStart([char[]]@('/'))
+    $lastSlash = $normalized.LastIndexOf('/')
+    if ($lastSlash -ge 0) {
+        $folderPath = $normalized.Substring(0, $lastSlash).Trim('/')
+    }
+    elseif ($FilesInSubfolders) {
+        # The source folder contains backup subfolders (for example FY 26-27),
+        # so a file sitting directly in the source root is mirrored at the
+        # bucket root instead of getting the source folder's name as a folder.
+        $folderPath = ''
+    }
+    else {
+        $folderPath = $SourceLeaf
+    }
+    $prefix = $BucketFolderPrefix.Trim([char[]]@('/'))
+    if ($prefix) {
+        if ($folderPath) {
+            return ('{0}/{1}' -f $prefix, $folderPath)
+        }
+        return $prefix
+    }
+    return $folderPath
+}
+
+function Join-GcsObjectName {
+    param(
+        [AllowEmptyString()][string]$FolderPath = '',
+        [Parameter(Mandatory = $true)][string]$FileName
+    )
+
+    $folder = $FolderPath.Trim([char[]]@('/'))
+    if ($folder) {
+        return ('{0}/{1}' -f $folder, $FileName)
+    }
+    return $FileName
+}
+
 function Update-DestinationLabel {
     param([hashtable]$Ui)
 

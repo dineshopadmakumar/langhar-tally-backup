@@ -254,27 +254,33 @@ elseif ($isSyncMode) {
         }
         $syncResultFileCount = $files.Count
 
-        # Mirror the folder structure below the source path (for example
-        # "FY 26-27") directly into the bucket instead of adding a separate
-        # company or snapshot segment in front of it.
+        # Mirror every folder below the source path directly into the bucket
+        # instead of adding the source folder's own name in front of it. When
+        # files sit directly in the source folder and no backup subfolders
+        # exist, the source folder's name is used as the bucket folder.
         $sourceRoot = $SourcePath.TrimEnd([char[]]@('\', '/'))
         $sourceLeaf = Split-Path -Leaf $sourceRoot
+        $relativePaths = New-Object 'System.Collections.Generic.Dictionary[string,string]' -ArgumentList ([System.StringComparer]::Ordinal)
+        $filesInSubfolders = $false
+        foreach ($file in $files) {
+            $relativePath = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+            $relativePaths[$file.FullName] = $relativePath
+            if ($relativePath.IndexOf('/') -ge 0) {
+                $filesInSubfolders = $true
+            }
+        }
         $backupEntries = New-Object System.Collections.Generic.List[object]
         $uploadFolders = New-Object System.Collections.Generic.List[string]
         $uploadFoldersSeen = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($file in $files) {
-            $relativePath = $file.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+            $relativePath = [string]$relativePaths[$file.FullName]
+            $folderPath = Get-BackupMirrorFolderPath -RelativePath $relativePath -SourceLeaf $sourceLeaf -FilesInSubfolders $filesInSubfolders -BucketFolderPrefix $bucketFolderPrefix
             $lastSlash = $relativePath.LastIndexOf('/')
             if ($lastSlash -ge 0) {
-                $folderPath = $relativePath.Substring(0, $lastSlash).Trim('/')
                 $fileName = $relativePath.Substring($lastSlash + 1)
             }
             else {
-                $folderPath = $sourceLeaf
                 $fileName = $relativePath
-            }
-            if ($bucketFolderPrefix) {
-                $folderPath = '{0}/{1}' -f $bucketFolderPrefix, $folderPath
             }
             [void]$backupEntries.Add([pscustomobject]@{
                 File         = $file
@@ -287,8 +293,9 @@ elseif ($isSyncMode) {
             }
         }
 
-        $uploadRootPrefix = if ($uploadFolders.Count -eq 1) { $uploadFolders[0] } else { $companyPrefix }
-        $backupUriBase = 'gs://{0}/{1}' -f $bucketName, $uploadRootPrefix
+        $folderLabels = @($uploadFolders | ForEach-Object { if ($_) { $_ } else { '<bucket root>' } })
+        $uploadRootPrefix = if ($uploadFoldersSeen.Contains('')) { '' } elseif ($uploadFolders.Count -eq 1) { $uploadFolders[0] } else { $companyPrefix }
+        $backupUriBase = if ($uploadRootPrefix) { 'gs://{0}/{1}' -f $bucketName, $uploadRootPrefix } else { 'gs://{0}' -f $bucketName }
         $destinationKey = $backupUriBase
         $sortedUploadFolders = @($uploadFolders | Sort-Object)
         $sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -312,7 +319,7 @@ elseif ($isSyncMode) {
             finally {
                 Save-LocalMd5Cache -Path $script:HashCachePath -Cache $dryRunHashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
             }
-            $dryRunUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
+            $dryRunUris = @($uploadFolders | ForEach-Object { if ($_) { 'gs://{0}/{1}' -f $bucketName, $_ } else { 'gs://{0}' -f $bucketName } })
             $dryRunUri = $dryRunUris[0]
             $dryRunMessage = ("DRY-RUN: would upload {0} file(s) from '{1}' to '{2}' ({3} already in Cloud Storage will be skipped)." -f $dryRunPlan.UploadEntries.Count, $SourcePath, ($dryRunUris -join ', '), $dryRunPlan.SkippedCount)
             Write-Log -Message $dryRunMessage -Event 'sync_dry_run' -Fields ([ordered]@{
@@ -322,6 +329,7 @@ elseif ($isSyncMode) {
                 files_skipped   = $dryRunPlan.SkippedCount
                 new_versions    = $dryRunPlan.NewVersionCount
                 folders         = $uploadFolders.Count
+                folder_paths    = ($folderLabels -join ', ')
                 source          = $SourcePath
                 destination     = ($dryRunUris -join ', ')
                 company         = $companySegment
@@ -330,7 +338,7 @@ elseif ($isSyncMode) {
             })
             Write-Log ("DRY-RUN: plan for company '{0}', {1} folder(s), {2} file(s), {3} new version(s)." -f $companySegment, $uploadFolders.Count, $files.Count, $dryRunPlan.NewVersionCount)
             foreach ($entry in $dryRunPlan.UploadEntries) {
-                $dryObjectName = '{0}/{1}' -f $entry.FolderPath, $entry.FileName
+                $dryObjectName = Join-GcsObjectName -FolderPath $entry.FolderPath -FileName $entry.FileName
                 Write-Log ("DRY-RUN: upload '{0}' -> gs://{1}/{2}" -f $entry.File.FullName, $bucketName, $dryObjectName)
             }
             if ($deleteUploadedLocalFiles) {
@@ -489,15 +497,15 @@ elseif ($isSyncMode) {
             }
         }
 
-        Write-Log -Message ("Syncing backup folder(s) '{0}' to {1}." -f (@($uploadFolders) -join "', '"), $backupUriBase) -Event 'sync_started' -Fields ([ordered]@{
+        Write-Log -Message ("Syncing backup folder(s) '{0}' to {1}." -f ($folderLabels -join "', '"), $backupUriBase) -Event 'sync_started' -Fields ([ordered]@{
             status      = 'running'
             source      = $SourcePath
             destination = $backupUriBase
             company     = $companySegment
-            folders     = (@($uploadFolders) -join ', ')
+            folders     = ($folderLabels -join ', ')
         })
 
-        $targetUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
+        $targetUris = @($uploadFolders | ForEach-Object { if ($_) { 'gs://{0}/{1}' -f $bucketName, $_ } else { 'gs://{0}' -f $bucketName } })
         $targetUri = $targetUris[0]
 
         $hashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope

@@ -395,7 +395,6 @@ function Start-CloudLoggingFlushProcess {
     }
 
     $jobPath = ''
-    $workerScriptPath = ''
     try {
         $deadlineUtc = [DateTime]::UtcNow.AddSeconds([Math]::Max(1, [int]$script:CloudLogFlushBudgetSeconds))
         $credentialKind = ''
@@ -418,29 +417,19 @@ function Start-CloudLoggingFlushProcess {
         $jobPath = Join-Path $tempRoot ('tally-backup-cloudlog-{0}.json' -f [guid]::NewGuid().ToString('N'))
         Write-AtomicTextFile -Path $jobPath -Content $jobJson
 
-        # Run the flush from a tiny generated script that only carries the
-        # helper functions it needs instead of re-parsing the full app script.
-        $workerScriptPath = Join-Path $tempRoot ('tally-backup-cloudflush-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
-        Write-AtomicTextFile -Path $workerScriptPath -Content (Get-CloudLogFlushWorkerScript)
-
+        # Run the flush from the installed script's internal worker mode.
         $workerArguments = @(
             '-NoProfile',
             '-NonInteractive',
-            '-ExecutionPolicy', 'Bypass'
-        )
-        if ($env:OS -eq 'Windows_NT') {
-            $workerArguments += @('-WindowStyle', 'Hidden')
-        }
-        $workerArguments += @(
-            '-File', (ConvertTo-QuotedArgument $workerScriptPath),
-            '-JobPath', (ConvertTo-QuotedArgument $jobPath)
+            '-ExecutionPolicy', 'Bypass',
+            '-File', (ConvertTo-QuotedArgument $script:ScriptPath),
+            '-CloudLogFlushFile', (ConvertTo-QuotedArgument $jobPath)
         )
         $startInfo = New-Object System.Diagnostics.ProcessStartInfo
         $startInfo.FileName = Get-PowerShellExecutable -ForCurrentHost
         $startInfo.Arguments = ($workerArguments -join ' ')
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
-        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
         $startInfo.WorkingDirectory = $script:AppDir
         # Detach the worker's standard handles so a caller capturing this
         # process's output does not wait for the background flush to finish.
@@ -469,9 +458,6 @@ function Start-CloudLoggingFlushProcess {
     catch {
         if ($jobPath -and (Test-Path -LiteralPath $jobPath)) {
             try { Remove-Item -LiteralPath $jobPath -Force -ErrorAction SilentlyContinue } catch { }
-        }
-        if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {
-            try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }
         }
         Write-LocalLogWarning ('Could not start cloud logging flush worker: {0}' -f $_.Exception.Message)
     }
@@ -584,79 +570,4 @@ function Invoke-CloudLogFlushWorkerJob {
             $script:GcsHttpClient = $null
         }
     }
-}
-
-function Get-CloudLogFlushWorkerScript {
-    # Emit only the helper functions the flush worker calls (and their
-    # dependencies) so it does not parse the whole Tally-Backup.ps1.
-    $functionNames = @(
-        'Invoke-CloudLogFlushWorkerJob',
-        'Add-CloudLogBufferEntry',
-        'Add-LocalLogLine',
-        'ConvertFrom-DerIntegerBytes',
-        'ConvertFrom-PemPrivateKey',
-        'ConvertFrom-Pkcs1PrivateKey',
-        'ConvertFrom-Pkcs8PrivateKey',
-        'ConvertTo-Base64Url',
-        'ConvertTo-CloudLogLabelValue',
-        'Get-ApiErrorInfo',
-        'Get-AuthToken',
-        'Get-CloudLogEventName',
-        'Get-CloudLogFlushRemainingSeconds',
-        'Get-FullPath',
-        'Get-GcsHttpClient',
-        'Get-HttpResponseErrorInfo',
-        'Get-JwtSignatureBytes',
-        'Get-MetadataHttpClient',
-        'Get-MetadataServerHost',
-        'Get-MetadataServerToken',
-        'Get-MetadataServerTokenUri',
-        'Get-PaddedBytes',
-        'Get-ResponseHeaderValue',
-        'Get-RetryDelaySeconds',
-        'Initialize-LogFile',
-        'Invoke-CloudLoggingFlush',
-        'Invoke-HttpClientRequest',
-        'Invoke-OAuthTokenRequest',
-        'New-HttpErrorInfo',
-        'Read-AuthorizedUserCredential',
-        'Read-DerElement',
-        'Read-GoogleCredential',
-        'Read-HttpResponseText',
-        'Read-ServiceAccount',
-        'Send-CloudLogEntries',
-        'Test-TransientStatusCode',
-        'Write-LocalLogWarning',
-        'Write-Log'
-    )
-    $builder = New-Object System.Text.StringBuilder
-    [void]$builder.AppendLine('param([Parameter(Mandatory = $true)][string]$JobPath)')
-    [void]$builder.AppendLine('$ProgressPreference = ''SilentlyContinue''')
-    foreach ($name in $functionNames) {
-        $command = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
-        if ($null -eq $command) {
-            continue
-        }
-        $definitionText = ([string]$command.Definition).Replace('$script:', '$global:')
-        if ($definitionText -match '^\s*function\s+') {
-            $definitionText = [regex]::Replace($definitionText, '^(\s*function\s+)', '${1}global:')
-            [void]$builder.AppendLine($definitionText)
-        }
-        else {
-            [void]$builder.AppendLine(('function global:{0} {{' -f $name))
-            [void]$builder.AppendLine($definitionText)
-            [void]$builder.AppendLine('}')
-        }
-        [void]$builder.AppendLine()
-    }
-    [void]$builder.AppendLine('$workerScriptPath = $PSCommandPath')
-    [void]$builder.AppendLine('try {')
-    [void]$builder.AppendLine('    Invoke-CloudLogFlushWorkerJob -JobPath $JobPath')
-    [void]$builder.AppendLine('}')
-    [void]$builder.AppendLine('finally {')
-    [void]$builder.AppendLine('    if ($workerScriptPath -and (Test-Path -LiteralPath $workerScriptPath)) {')
-    [void]$builder.AppendLine('        try { Remove-Item -LiteralPath $workerScriptPath -Force -ErrorAction SilentlyContinue } catch { }')
-    [void]$builder.AppendLine('    }')
-    [void]$builder.AppendLine('}')
-    return $builder.ToString()
 }

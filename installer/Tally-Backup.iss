@@ -248,47 +248,37 @@ begin
   end;
 end;
 
-function GetFallbackStopTrayEncoded: String;
-begin
-  Result := '';
-  Result := Result + 'JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAiAFMAdABvAHAAIgAKACQAbQB1AHQAZQB4';
-  Result := Result + 'AE4AYQBtAGUAIAA9ACAAIgBMAG8AYwBhAGwAXABMAGEAbgBnAGgAYQByAFQAYQBsAGwAeQBCAGEAYwBrAHUAcABUAHIAYQB5ACIA';
-  Result := Result + 'CgAkAGUAdgBlAG4AdABOAGEAbQBlACAAPQAgACIATABvAGMAYQBsAFwATABhAG4AZwBoAGEAcgBUAGEAbABsAHkAQgBhAGMAawB1';
-  Result := Result + 'AHAAVAByAGEAeQBSAGUAcwB0AGEAcgB0ACIACgBmAHUAbgBjAHQAaQBvAG4AIABUAGUAcwB0AC0AVAByAGEAeQBPAHAAZQBuACAA';
-  Result := Result + 'ewAKACAAIAAkAG0AIAA9ACAAJABuAHUAbABsAAoAIAAgAHQAcgB5ACAAewAKACAAIAAgACAAJABtACAAPQAgAFsAUwB5AHMAdABl';
-  Result := Result + 'AG0ALgBUAGgAcgBlAGEAZABpAG4AZwAuAE0AdQB0AGUAeABdADoAOgBPAHAAZQBuAEUAeABpAHMAdABpAG4AZwAoACQAbQB1AHQA';
-  Result := Result + 'ZQB4AE4AYQBtAGUAKQAKACAAIAAgACAAcgBlAHQAdQByAG4AIAAkAHQAcgB1AGUACgAgACAAfQAKACAAIABjAGEAdABjAGgAIABb';
-  Result := Result + 'AFMAeQBzAHQAZQBtAC4AVABoAHIAZQBhAGQAaQBuAGcALgBXAGEAaQB0AEgAYQBuAGQAbABlAEMAYQBuAG4AbwB0AEIAZQBPAHAA';
-  Result := Result + 'ZQBuAGUAZABFAHgAYwBlAHAAdABpAG8AbgBdACAAewAgAHIAZQB0AHUAcgBuACAAJABmAGEAbABzAGUAIAB9AAoAIAAgAGMAYQB0';
-  Result := Result + 'AGMAaAAgAHsAIAByAGUAdAB1AHIAbgAgACQAdAByAHUAZQAgAH0ACgAgACAAZgBpAG4AYQBsAGwAeQAgAHsAIABpAGYAIAAoACQA';
-  Result := Result + 'bQApACAAewAgACQAbQAuAEQAaQBzAHAAbwBzAGUAKAApACAAfQAgAH0ACgB9AAoAaQBmACAAKAAtAG4AbwB0ACAAKABUAGUAcwB0';
-  Result := Result + 'AC0AVAByAGEAeQBPAHAAZQBuACkAKQAgAHsAIABlAHgAaQB0ACAAMAAgAH0ACgAkAHMAaQBnAG4AYQBsACAAPQAgACQAbgB1AGwA';
-  Result := Result + 'bAAKAHQAcgB5ACAAewAKACAAIAAkAGMAcgBlAGEAdABlAGQATgBlAHcAIAA9ACAAJABmAGEAbABzAGUACgAgACAAdAByAHkAIAB7';
-  Result := Result + 'ACAAJABzAGkAZwBuAGEAbAAgAD0AIABbAFMAeQBzAHQAZQBtAC4AVABoAHIAZQBhAGQAaQBuAGcALgBFAHYAZQBuAHQAVwBhAGkA';
-  Result := Result + 'dABIAGEAbgBkAGwAZQBdADoAOgBPAHAAZQBuAEUAeABpAHMAdABpAG4AZwAoACQAZQB2AGUAbgB0AE4AYQBtAGUAKQAgAH0ACgAg';
-  Result := Result + 'ACAAYwBhAHQAYwBoACAAewAgACQAcwBpAGcAbgBhAGwAIAA9ACAAWwBTAHkAcwB0AGUAbQAuAFQAaAByAGUAYQBkAGkAbgBnAC4A';
-  Result := Result + 'RQB2AGUAbgB0AFcAYQBpAHQASABhAG4AZABsAGUAXQA6ADoAbgBlAHcAKAAkAGYAYQBsAHMAZQAsACAAWwBTAHkAcwB0AGUAbQAu';
-  Result := Result + 'AFQAaAByAGUAYQBkAGkAbgBnAC4ARQB2AGUAbgB0AFIAZQBzAGUAdABNAG8AZABlAF0AOgA6AEEAdQB0AG8AUgBlAHMAZQB0ACwA';
-  Result := Result + 'IAAkAGUAdgBlAG4AdABOAGEAbQBlACwAIABbAHIAZQBmAF0AJABjAHIAZQBhAHQAZQBkAE4AZQB3ACkAIAB9AAoAIAAgAFsAdgBv';
-  Result := Result + 'AGkAZABdACQAcwBpAGcAbgBhAGwALgBTAGUAdAAoACkACgB9AAoAYwBhAHQAYwBoACAAewAgAH0ACgBmAGkAbgBhAGwAbAB5ACAA';
-  Result := Result + 'ewAgAGkAZgAgACgAJABzAGkAZwBuAGEAbAApACAAewAgACQAcwBpAGcAbgBhAGwALgBEAGkAcwBwAG8AcwBlACgAKQAgAH0AIAB9';
-  Result := Result + 'AAoAJABkAGUAYQBkAGwAaQBuAGUAIAA9ACAAKABHAGUAdAAtAEQAYQB0AGUAKQAuAEEAZABkAFMAZQBjAG8AbgBkAHMAKAAxADUA';
-  Result := Result + 'KQAKAHcAaABpAGwAZQAgACgAKABHAGUAdAAtAEQAYQB0AGUAKQAgAC0AbAB0ACAAJABkAGUAYQBkAGwAaQBuAGUAKQAgAHsACgAg';
-  Result := Result + 'ACAAaQBmACAAKAAtAG4AbwB0ACAAKABUAGUAcwB0AC0AVAByAGEAeQBPAHAAZQBuACkAKQAgAHsAIABlAHgAaQB0ACAAMQAwACAA';
-  Result := Result + 'fQAKACAAIABTAHQAYQByAHQALQBTAGwAZQBlAHAAIAAtAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzACAAMgAwADAACgB9AAoAaQBm';
-  Result := Result + 'ACAAKAAtAG4AbwB0ACAAKABUAGUAcwB0AC0AVAByAGEAeQBPAHAAZQBuACkAKQAgAHsAIABlAHgAaQB0ACAAMQAwACAAfQAKAGUA';
-  Result := Result + 'eABpAHQAIAAxAAoA';
-end;
-
 function StopTrayForUninstall(var ResultCode: Integer): Boolean;
 var
   HelperPath: String;
 begin
   HelperPath := ExpandConstant('{app}\installer\stop-tray.ps1');
-  if FileExists(HelperPath) then
-    Result := RunPowerShellScript(HelperPath, '', ResultCode)
-  else
-    Result := Exec(PowerShellExe, '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + GetFallbackStopTrayEncoded, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not FileExists(HelperPath) then
+  begin
+    ResultCode := 0;
+    Result := False;
+    Exit;
+  end;
+  Result := RunPowerShellScript(HelperPath, '', ResultCode);
+end;
+
+procedure WriteUpdateMarker(const Installed: Boolean; const ErrorText: String);
+var
+  MarkerPath, Version, Body: String;
+begin
+  try
+    MarkerPath := ExpandConstant('{app}\sync-tally-backups.update.json');
+    Version := ExpandConstant('{#AppVersion}');
+    Body := '{"Version":"' + Version + '","PreviousVersion":"","Installed":';
+    if Installed then
+      Body := Body + 'true'
+    else
+      Body := Body + 'false';
+    Body := Body + ',"ExitCode":0,"Error":"' + ErrorText + '","TimestampUtc":"' +
+      GetDateTimeString('yyyy-mm-dd"T"hh:nn:ss"Z"', '-', ':') + '"}';
+    SaveStringToFile(MarkerPath, Body, False);
+  except
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -335,7 +325,10 @@ begin
     InstallCompleted := True;
     DeleteUpgradeBackup;
     if TrayWasRunning then
+    begin
+      WriteUpdateMarker(True, '');
       StartTray;
+    end;
   end;
 end;
 
@@ -345,7 +338,10 @@ begin
   begin
     RestoreUpgradeBackup;
     if TrayWasRunning then
+    begin
+      WriteUpdateMarker(False, 'The installer did not complete.');
       StartTray;
+    end;
   end;
 end;
 

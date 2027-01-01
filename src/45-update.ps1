@@ -447,6 +447,26 @@ function Start-UpdateDownload {
     }
 }
 
+function Get-UpdateDownloadDirectory {
+    $localAppData = [string]$env:LOCALAPPDATA
+    $base = ''
+    if ($localAppData -and $localAppData.Trim()) {
+        $base = Join-Path $localAppData.Trim() 'Tally Backup\updates'
+    }
+    else {
+        $base = Join-Path ([System.IO.Path]::GetTempPath()) 'Tally Backup updates'
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) {
+            New-Item -ItemType Directory -Path $base -Force | Out-Null
+        }
+        return $base
+    }
+    catch {
+        return [System.IO.Path]::GetTempPath()
+    }
+}
+
 function Complete-UpdateDownload {
     $context = $script:UpdateDownloadContext
     if ($null -eq $context) {
@@ -505,7 +525,7 @@ function Complete-UpdateDownload {
     }
 
     try {
-        $installerPath = Join-Path ([System.IO.Path]::GetTempPath()) ('Tally-Backup-Setup-{0}.exe' -f $info.Version)
+        $installerPath = Join-Path (Get-UpdateDownloadDirectory) ('Tally-Backup-Setup-{0}.exe' -f $info.Version)
         if (Test-Path -LiteralPath $installerPath -PathType Leaf) {
             Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
         }
@@ -614,118 +634,6 @@ function Handle-UpdateCheckResult {
     }
 }
 
-function Get-UpdateInstallHelperScript {
-    return @'
-param(
-    [Parameter(Mandatory = $true)][string]$InstallerPath,
-    [Parameter(Mandatory = $true)][string]$TrayScriptPath,
-    [Parameter(Mandatory = $true)][string]$PowerShellPath,
-    [Parameter(Mandatory = $true)][int]$TrayPid,
-    [Parameter(Mandatory = $true)][string]$MarkerPath,
-    [Parameter(Mandatory = $true)][string]$Version,
-    [string]$PreviousVersion = '',
-    [string]$ConfigPath = ''
-)
-
-$ErrorActionPreference = 'Continue'
-
-# Wait for the tray process to exit so the installer can replace its files.
-$deadline = (Get-Date).AddSeconds(60)
-while ((Get-Date) -lt $deadline) {
-    $stillRunning = $false
-    try {
-        $trayProcess = [System.Diagnostics.Process]::GetProcessById($TrayPid)
-        if ($trayProcess -and -not $trayProcess.HasExited) {
-            $stillRunning = $true
-        }
-    }
-    catch {
-        $stillRunning = $false
-    }
-    if (-not $stillRunning) {
-        break
-    }
-    Start-Sleep -Milliseconds 250
-}
-
-$exitCode = -1
-$errorMessage = ''
-try {
-    $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
-    $installProcess = Start-Process -FilePath $InstallerPath -ArgumentList $installerArgs -Wait -PassThru
-    if ($installProcess) {
-        $exitCode = [int]$installProcess.ExitCode
-    }
-}
-catch {
-    $errorMessage = $_.Exception.Message
-    $exitCode = -1
-}
-$installed = ($exitCode -eq 0 -or $exitCode -eq 3010)
-if (-not $installed -and -not $errorMessage) {
-    $errorMessage = ('The installer exited with code {0}.' -f $exitCode)
-}
-if ($installed) {
-    $installedScriptText = ''
-    try {
-        $installedScriptText = Get-Content -LiteralPath $TrayScriptPath -Raw -Encoding UTF8 -ErrorAction Stop
-    }
-    catch {
-        $installedScriptText = ''
-    }
-    $versionMarker = "`$script:AppVersion = '$Version'"
-    if (-not $installedScriptText -or $installedScriptText.IndexOf($versionMarker, [System.StringComparison]::Ordinal) -lt 0) {
-        $installed = $false
-        if (-not $errorMessage) {
-            $errorMessage = ('The installed script does not report version {0}.' -f $Version)
-        }
-    }
-}
-
-try {
-    $marker = [ordered]@{
-        Version         = $Version
-        PreviousVersion = $PreviousVersion
-        Installed       = [bool]$installed
-        ExitCode        = [int]$exitCode
-        Error           = [string]$errorMessage
-        TimestampUtc    = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
-    }
-    $json = $marker | ConvertTo-Json -Depth 3
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($MarkerPath, $json, $utf8NoBom)
-}
-catch { }
-
-if ($installed) {
-    try {
-        if (Test-Path -LiteralPath $InstallerPath -PathType Leaf) {
-            Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
-        }
-    }
-    catch { }
-}
-
-if (Test-Path -LiteralPath $TrayScriptPath -PathType Leaf) {
-    $escapedScript = $TrayScriptPath.Replace('"', '\"')
-    $trayArgs = '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "' + $escapedScript + '" -Tray'
-    if ($ConfigPath -and $ConfigPath.Trim()) {
-        $escapedConfig = $ConfigPath.Replace('"', '\"')
-        $trayArgs += ' -ConfigPath "' + $escapedConfig + '"'
-    }
-    try {
-        Start-Process -FilePath $PowerShellPath -ArgumentList $trayArgs -WindowStyle Hidden
-    }
-    catch { }
-}
-
-try {
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-}
-catch { }
-'@
-}
-
 function Invoke-UpdateInstall {
     param([Parameter(Mandatory = $true)]$Pending)
 
@@ -747,28 +655,17 @@ function Invoke-UpdateInstall {
     $script:UpdatingVersion = $version
     Update-TrayUi
 
-    $helperPath = ''
+    $installerArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
     try {
-        $helperPath = Join-Path ([System.IO.Path]::GetTempPath()) ('TallyBackupUpdate-{0}.ps1' -f [guid]::NewGuid().ToString('N'))
-        Write-AtomicTextFile -Path $helperPath -Content (Get-UpdateInstallHelperScript)
-        $markerPath = Join-Path $script:AppDir $script:UpdateMarkerFileName
-        $psExe = Get-PowerShellExecutable
-        $arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File {0} -InstallerPath {1} -TrayScriptPath {2} -PowerShellPath {3} -TrayPid {4} -MarkerPath {5} -Version {6} -PreviousVersion {7}' -f (ConvertTo-QuotedArgument $helperPath), (ConvertTo-QuotedArgument ([string]$Pending.InstallerPath)), (ConvertTo-QuotedArgument ([string]$script:ScriptPath)), (ConvertTo-QuotedArgument ([string]$psExe)), $PID, (ConvertTo-QuotedArgument $markerPath), (ConvertTo-QuotedArgument $version), (ConvertTo-QuotedArgument ([string]$script:AppVersion))
-        if ($script:ConfigPath -and $script:ConfigPath.Trim()) {
-            $arguments += (' -ConfigPath {0}' -f (ConvertTo-QuotedArgument ([string]$script:ConfigPath)))
-        }
-        $helperProcess = Start-Process -FilePath $psExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
-        if ($null -eq $helperProcess) {
-            throw 'The update helper could not be started.'
+        $installerProcess = Start-Process -FilePath ([string]$Pending.InstallerPath) -ArgumentList $installerArgs -PassThru
+        if ($null -eq $installerProcess) {
+            throw 'The update installer could not be started.'
         }
     }
     catch {
-        if ($helperPath) {
-            try { Remove-Item -LiteralPath $helperPath -Force -ErrorAction SilentlyContinue } catch { }
-        }
         # Do not leave the ready pending installer in place: Update-TrayUpdateState
         # retries a ready pending install on every timer tick, which would turn
-        # a persistent helper-launch failure into a once-per-second retry loop.
+        # a persistent launch failure into a once-per-second retry loop.
         $failedInstallerPath = ''
         if ($Pending -and (Test-HasProperty -InputObject $Pending -Name 'InstallerPath')) {
             $failedInstallerPath = [string]$Pending.InstallerPath
@@ -786,6 +683,17 @@ function Invoke-UpdateInstall {
         Show-UpdateNotification -Title 'Tally Backup update failed' -Message ('Could not start the update installer. ' + $_.Exception.Message) -IsError
         Update-TrayUi
         return
+    }
+
+    # Wait for the installer's stop-tray helper to signal the tray restart
+    # event before closing. The installer records that the tray was running
+    # from that handshake and starts it again after installing; exiting
+    # immediately could make the installer think no tray was running.
+    if ($script:RestartEvent) {
+        try { [void]$script:RestartEvent.WaitOne(30000) } catch { }
+    }
+    else {
+        Start-Sleep -Milliseconds 1500
     }
 
     $script:PendingUpdateInstall = $null
@@ -920,38 +828,52 @@ function Complete-UpdateMarkerNotification {
 function Remove-StaleUpdateTempFiles {
     param([double]$MinimumAgeHours = 24)
 
+    $directories = New-Object System.Collections.Generic.List[string]
     $tempDir = ''
-    try { $tempDir = [System.IO.Path]::GetTempPath() } catch { return }
-    if (-not $tempDir) {
-        return
+    try { $tempDir = [System.IO.Path]::GetTempPath() } catch { $tempDir = '' }
+    if ($tempDir) {
+        [void]$directories.Add($tempDir)
+    }
+    $updateDir = ''
+    try {
+        $localAppData = [string]$env:LOCALAPPDATA
+        if ($localAppData -and $localAppData.Trim()) {
+            $updateDir = Join-Path $localAppData.Trim() 'Tally Backup\updates'
+        }
+    }
+    catch { $updateDir = '' }
+    if ($updateDir -and ($directories -notcontains $updateDir) -and (Test-Path -LiteralPath $updateDir -PathType Container)) {
+        [void]$directories.Add($updateDir)
     }
     $cutoff = [DateTime]::UtcNow.AddHours(-1 * [Math]::Max(1, $MinimumAgeHours))
     $pendingPath = ''
     if ($script:PendingUpdateInstall -and (Test-HasProperty -InputObject $script:PendingUpdateInstall -Name 'InstallerPath')) {
         $pendingPath = [string]$script:PendingUpdateInstall.InstallerPath
     }
-    foreach ($pattern in @('Tally-Backup-Setup-*.exe', 'TallyBackupUpdate-*.ps1')) {
-        $files = @()
-        try {
-            $files = @(Get-ChildItem -LiteralPath $tempDir -Filter $pattern -File -ErrorAction SilentlyContinue)
-        }
-        catch {
+    foreach ($directory in $directories) {
+        foreach ($pattern in @('Tally-Backup-Setup-*.exe', 'TallyBackupUpdate-*.ps1')) {
             $files = @()
-        }
-        foreach ($file in $files) {
-            if ($null -eq $file) {
-                continue
-            }
-            if ($pendingPath -and $file.FullName.Trim() -ieq $pendingPath.Trim()) {
-                continue
-            }
             try {
-                if ($file.LastWriteTimeUtc -gt $cutoff) {
+                $files = @(Get-ChildItem -LiteralPath $directory -Filter $pattern -File -ErrorAction SilentlyContinue)
+            }
+            catch {
+                $files = @()
+            }
+            foreach ($file in $files) {
+                if ($null -eq $file) {
                     continue
                 }
-                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+                if ($pendingPath -and $file.FullName.Trim() -ieq $pendingPath.Trim()) {
+                    continue
+                }
+                try {
+                    if ($file.LastWriteTimeUtc -gt $cutoff) {
+                        continue
+                    }
+                    Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+                }
+                catch { }
             }
-            catch { }
         }
     }
 }
