@@ -66,7 +66,7 @@ Installation (Windows installer)
 
 Tray examples:
   .\Tally-Backup.ps1
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
+  powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
 
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'

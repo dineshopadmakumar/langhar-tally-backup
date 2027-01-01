@@ -46,13 +46,72 @@ jobs:
           $result = Invoke-Pester -Path .\tests -PassThru
           if ($result.FailedCount -gt 0) { exit 1 }
 
+      - name: Build stamped app script
+        id: stamp
+        shell: pwsh
+        run: |
+          $tagArgs = @()
+          if ("${{ github.ref_name }}" -match '^v') {
+            $tagArgs = @('--tag', "${{ github.ref_name }}")
+          }
+          $version = (& python tools/build-installer.py --print-version @tagArgs).Trim()
+          if (-not $version) { throw 'Could not resolve the app version.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          & python tools/build.py --version $version
+
+      - name: Sign app script
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODE_SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CODE_SIGN_PFX_PASSWORD }}
+        run: |
+          if (-not $env:SIGN_PFX_BASE64) {
+            Write-Host 'Code signing certificate is not configured; skipping script signing.'
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'tally-codesign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          try {
+            $password = ConvertTo-SecureString $env:SIGN_PFX_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            $result = Set-AuthenticodeSignature -FilePath 'Tally-Backup.ps1' -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+            if ($result.Status -ne 'Valid') { throw "Signing Tally-Backup.ps1 failed: $($result.Status) $($result.StatusMessage)" }
+          }
+          finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Build the installer
         if: startsWith(github.ref, 'refs/tags/v')
-        run: python tools/build-installer.py --tag "${{ github.ref_name }}"
+        run: python tools/build-installer.py --no-build --tag "${{ github.ref_name }}"
 
       - name: Build the installer (manual run)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: python tools/build-installer.py
+        run: python tools/build-installer.py --no-build
+
+      - name: Sign installer
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODE_SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CODE_SIGN_PFX_PASSWORD }}
+        run: |
+          if (-not $env:SIGN_PFX_BASE64) {
+            Write-Host 'Code signing certificate is not configured; skipping installer signing.'
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'tally-codesign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          try {
+            $password = ConvertTo-SecureString $env:SIGN_PFX_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            Get-ChildItem -Path dist -Filter 'Tally-Backup-Setup-*.exe' | ForEach-Object {
+              $result = Set-AuthenticodeSignature -FilePath $_.FullName -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+              if ($result.Status -ne 'Valid') { throw "Signing $($_.Name) failed: $($result.Status) $($result.StatusMessage)" }
+            }
+          }
+          finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload the installer artifact
         uses: actions/upload-artifact@v4

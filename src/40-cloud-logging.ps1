@@ -421,7 +421,7 @@ function Start-CloudLoggingFlushProcess {
         $workerArguments = @(
             '-NoProfile',
             '-NonInteractive',
-            '-ExecutionPolicy', 'Bypass',
+            '-ExecutionPolicy', 'RemoteSigned',
             '-File', (ConvertTo-QuotedArgument $script:ScriptPath),
             '-CloudLogFlushFile', (ConvertTo-QuotedArgument $jobPath)
         )

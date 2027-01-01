@@ -66,7 +66,7 @@ Installation (Windows installer)
 
 Tray examples:
   .\Tally-Backup.ps1
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
+  powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File .\Tally-Backup.ps1 -Tray
 
 Sync CLI examples:
   .\Tally-Backup.ps1 -Sync -SourcePath 'D:\TallyBackups\Acme' -ServiceAccountJson 'C:\TallyBackup\service-account.json'
@@ -283,7 +283,7 @@ $script:MetadataHttpClient = $null
 $script:MetadataProbeContext = $null
 $script:CredentialStatusCache = $null
 $script:CredentialStatusCacheSeconds = 60
-$script:AppVersion = '1.0.2'
+$script:AppVersion = '1.0.3'
 $script:TrayMutexName = 'Local\LangharTallyBackupTray'
 $script:TrayRestartEventName = 'Local\LangharTallyBackupTrayRestart'
 $script:SyncMutexNames = @('Global\LangharTallyBackupSync', 'Local\LangharTallyBackupSync')
@@ -562,7 +562,7 @@ function Get-StartupCommand {
         [string]$ConfigPath = ''
     )
 
-    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
+    $command = '"{0}" -NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
     if ($ConfigPath -and $ConfigPath.Trim()) {
         $command += ' -ConfigPath {0}' -f (ConvertTo-QuotedArgument $ConfigPath.Trim())
     }
@@ -765,39 +765,37 @@ function Register-TaskCleanup {
         [AllowEmptyCollection()][System.IDisposable[]]$Resources = @()
     )
 
+    # Best-effort cleanup without runtime C# compilation (a common antivirus
+    # heuristic). Wait briefly for an almost-finished task, then dispose its
+    # result and resources. If it is still running, the caller keeps its
+    # existing fallback and lets the runtime reclaim the handles.
     try {
-        if (-not ('TallyBackup.TaskCleanupHelper' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Threading.Tasks;
-namespace TallyBackup {
-    public static class TaskCleanupHelper {
-        public static void ObserveAndDispose(Task task, IDisposable[] resources) {
-            Action<Task> cleanup = completed => {
-                try { var ignored = completed.Exception; } catch { }
-                try {
-                    if (!completed.IsFaulted && !completed.IsCanceled) {
-                        var resultProperty = completed.GetType().GetProperty("Result");
-                        if (resultProperty != null) {
-                            var result = resultProperty.GetValue(completed, null) as IDisposable;
-                            if (result != null) { try { result.Dispose(); } catch { } }
-                        }
-                    }
-                } catch { }
-                if (resources != null) {
-                    foreach (var resource in resources) {
-                        try { if (resource != null) resource.Dispose(); } catch { }
+        if ($null -eq $Task) {
+            return $false
+        }
+        if (-not $Task.IsCompleted) {
+            try { [void]$Task.Wait(100) } catch { }
+        }
+        if (-not $Task.IsCompleted) {
+            return $false
+        }
+        try {
+            if ($Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+                $resultProperty = $Task.GetType().GetProperty('Result')
+                if ($null -ne $resultProperty) {
+                    $result = $resultProperty.GetValue($Task, $null)
+                    if ($result -is [System.IDisposable]) {
+                        try { $result.Dispose() } catch { }
                     }
                 }
-            };
-            if (task.IsCompleted) { cleanup(task); return; }
-            try { task.ContinueWith(cleanup, TaskContinuationOptions.ExecuteSynchronously); } catch { }
+            }
         }
-    }
-}
-'@
+        catch { }
+        foreach ($resource in @($Resources)) {
+            if ($resource) {
+                try { $resource.Dispose() } catch { }
+            }
         }
-        [TallyBackup.TaskCleanupHelper]::ObserveAndDispose($Task, $Resources)
         return $true
     }
     catch {
@@ -5335,7 +5333,7 @@ function Start-CloudLoggingFlushProcess {
         $workerArguments = @(
             '-NoProfile',
             '-NonInteractive',
-            '-ExecutionPolicy', 'Bypass',
+            '-ExecutionPolicy', 'RemoteSigned',
             '-File', (ConvertTo-QuotedArgument $script:ScriptPath),
             '-CloudLogFlushFile', (ConvertTo-QuotedArgument $jobPath)
         )
@@ -6174,10 +6172,10 @@ function Invoke-UpdateInstall {
         return
     }
 
-    # Wait for the installer's stop-tray helper to signal the tray restart
-    # event before closing. The installer records that the tray was running
-    # from that handshake and starts it again after installing; exiting
-    # immediately could make the installer think no tray was running.
+    # Wait for the installer to signal the tray restart event before closing.
+    # The installer records that the tray was running from that handshake and
+    # starts it again after installing; exiting immediately could make the
+    # installer think no tray was running.
     if ($script:RestartEvent) {
         try { [void]$script:RestartEvent.WaitOne(30000) } catch { }
     }
@@ -6571,27 +6569,11 @@ function New-TrayIcon {
 
         $hIcon = $bitmap.GetHicon()
         $iconFromHandle = [System.Drawing.Icon]::FromHandle($hIcon)
-        # Icon.FromHandle does not own the HICON, so clone it into an owned icon
-        # and release the native handle. If DestroyIcon is unavailable the small
-        # handle leak is bounded to the few cached tray icons.
+        # Icon.FromHandle does not own the HICON, so clone it into an owned icon.
+        # The small handle leak is bounded to the few cached tray icons; avoiding
+        # a second Add-Type keeps the script free of extra P/Invoke compilation.
         $ownedIcon = [System.Drawing.Icon]::new($iconFromHandle, $iconFromHandle.Size)
         $iconFromHandle.Dispose()
-        try {
-            if (-not ('TallyBackup.NativeIconMethods' -as [type])) {
-                Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-namespace TallyBackup {
-    public static class NativeIconMethods {
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool DestroyIcon(IntPtr hIcon);
-    }
-}
-'@
-            }
-            [void][TallyBackup.NativeIconMethods]::DestroyIcon($hIcon)
-        }
-        catch { }
         return [pscustomobject]@{
             Icon   = $ownedIcon
             Bitmap = $bitmap
@@ -8104,7 +8086,7 @@ function Start-SyncRun {
     $arguments = @(
         '-NoProfile',
         '-NonInteractive',
-        '-ExecutionPolicy', 'Bypass',
+        '-ExecutionPolicy', 'RemoteSigned',
         '-File', (ConvertTo-QuotedArgument $script:ScriptPath),
         '-Sync',
         '-SourcePath', (ConvertTo-QuotedArgument ([string]$script:Config.SourcePath)),

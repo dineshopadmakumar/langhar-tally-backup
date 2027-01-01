@@ -175,27 +175,11 @@ function New-TrayIcon {
 
         $hIcon = $bitmap.GetHicon()
         $iconFromHandle = [System.Drawing.Icon]::FromHandle($hIcon)
-        # Icon.FromHandle does not own the HICON, so clone it into an owned icon
-        # and release the native handle. If DestroyIcon is unavailable the small
-        # handle leak is bounded to the few cached tray icons.
+        # Icon.FromHandle does not own the HICON, so clone it into an owned icon.
+        # The small handle leak is bounded to the few cached tray icons; avoiding
+        # a second Add-Type keeps the script free of extra P/Invoke compilation.
         $ownedIcon = [System.Drawing.Icon]::new($iconFromHandle, $iconFromHandle.Size)
         $iconFromHandle.Dispose()
-        try {
-            if (-not ('TallyBackup.NativeIconMethods' -as [type])) {
-                Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-namespace TallyBackup {
-    public static class NativeIconMethods {
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool DestroyIcon(IntPtr hIcon);
-    }
-}
-'@
-            }
-            [void][TallyBackup.NativeIconMethods]::DestroyIcon($hIcon)
-        }
-        catch { }
         return [pscustomobject]@{
             Icon   = $ownedIcon
             Bitmap = $bitmap
@@ -1708,7 +1692,7 @@ function Start-SyncRun {
     $arguments = @(
         '-NoProfile',
         '-NonInteractive',
-        '-ExecutionPolicy', 'Bypass',
+        '-ExecutionPolicy', 'RemoteSigned',
         '-File', (ConvertTo-QuotedArgument $script:ScriptPath),
         '-Sync',
         '-SourcePath', (ConvertTo-QuotedArgument ([string]$script:Config.SourcePath)),

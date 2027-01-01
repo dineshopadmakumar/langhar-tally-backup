@@ -242,7 +242,7 @@ function Get-StartupCommand {
         [string]$ConfigPath = ''
     )
 
-    $command = '"{0}" -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
+    $command = '"{0}" -NoProfile -ExecutionPolicy RemoteSigned -STA -WindowStyle Hidden -File "{1}" -Tray' -f (Get-PowerShellExecutable), $ScriptPath
     if ($ConfigPath -and $ConfigPath.Trim()) {
         $command += ' -ConfigPath {0}' -f (ConvertTo-QuotedArgument $ConfigPath.Trim())
     }
@@ -445,39 +445,37 @@ function Register-TaskCleanup {
         [AllowEmptyCollection()][System.IDisposable[]]$Resources = @()
     )
 
+    # Best-effort cleanup without runtime C# compilation (a common antivirus
+    # heuristic). Wait briefly for an almost-finished task, then dispose its
+    # result and resources. If it is still running, the caller keeps its
+    # existing fallback and lets the runtime reclaim the handles.
     try {
-        if (-not ('TallyBackup.TaskCleanupHelper' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Threading.Tasks;
-namespace TallyBackup {
-    public static class TaskCleanupHelper {
-        public static void ObserveAndDispose(Task task, IDisposable[] resources) {
-            Action<Task> cleanup = completed => {
-                try { var ignored = completed.Exception; } catch { }
-                try {
-                    if (!completed.IsFaulted && !completed.IsCanceled) {
-                        var resultProperty = completed.GetType().GetProperty("Result");
-                        if (resultProperty != null) {
-                            var result = resultProperty.GetValue(completed, null) as IDisposable;
-                            if (result != null) { try { result.Dispose(); } catch { } }
-                        }
-                    }
-                } catch { }
-                if (resources != null) {
-                    foreach (var resource in resources) {
-                        try { if (resource != null) resource.Dispose(); } catch { }
+        if ($null -eq $Task) {
+            return $false
+        }
+        if (-not $Task.IsCompleted) {
+            try { [void]$Task.Wait(100) } catch { }
+        }
+        if (-not $Task.IsCompleted) {
+            return $false
+        }
+        try {
+            if ($Task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+                $resultProperty = $Task.GetType().GetProperty('Result')
+                if ($null -ne $resultProperty) {
+                    $result = $resultProperty.GetValue($Task, $null)
+                    if ($result -is [System.IDisposable]) {
+                        try { $result.Dispose() } catch { }
                     }
                 }
-            };
-            if (task.IsCompleted) { cleanup(task); return; }
-            try { task.ContinueWith(cleanup, TaskContinuationOptions.ExecuteSynchronously); } catch { }
+            }
         }
-    }
-}
-'@
+        catch { }
+        foreach ($resource in @($Resources)) {
+            if ($resource) {
+                try { $resource.Dispose() } catch { }
+            }
         }
-        [TallyBackup.TaskCleanupHelper]::ObserveAndDispose($Task, $Resources)
         return $true
     }
     catch {

@@ -685,10 +685,10 @@ function Invoke-UpdateInstall {
         return
     }
 
-    # Wait for the installer's stop-tray helper to signal the tray restart
-    # event before closing. The installer records that the tray was running
-    # from that handshake and starts it again after installing; exiting
-    # immediately could make the installer think no tray was running.
+    # Wait for the installer to signal the tray restart event before closing.
+    # The installer records that the tray was running from that handshake and
+    # starts it again after installing; exiting immediately could make the
+    # installer think no tray was running.
     if ($script:RestartEvent) {
         try { [void]$script:RestartEvent.WaitOne(30000) } catch { }
     }

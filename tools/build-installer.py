@@ -124,8 +124,6 @@ def check_installer_inputs() -> None:
         if not (ROOT / asset).is_file():
             fail(f"missing runtime asset: {asset}")
 
-    check_text_file(INSTALLER_DIR / "stop-tray.ps1", "the tray-stop helper")
-    check_text_file(INSTALLER_DIR / "startup-registration.ps1", "the startup registration helper")
     check_text_file(INSTALLER_DIR / "sync-tally-backups.config.json", "the default config template")
     if not ISS_PATH.is_file():
         fail("missing installer/Tally-Backup.iss")
@@ -138,8 +136,6 @@ def check_installer_inputs() -> None:
     expected = {(ROOT / asset).resolve() for asset in RUNTIME_ASSETS}
     expected.add((ROOT / "Tally-Backup.ps1").resolve())
     expected.add((INSTALLER_DIR / "sync-tally-backups.config.json").resolve())
-    expected.add((INSTALLER_DIR / "stop-tray.ps1").resolve())
-    expected.add((INSTALLER_DIR / "startup-registration.ps1").resolve())
 
     missing = sorted(str(path.relative_to(ROOT)) for path in expected - referenced)
     if missing:
@@ -209,6 +205,8 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="validate installer inputs without compiling")
     parser.add_argument("--iscc", metavar="PATH", help="path to ISCC.exe (default: search PATH and Program Files)")
     parser.add_argument("--tag", metavar="TAG", help="use this release tag (for example v1.2.3) as the app version")
+    parser.add_argument("--no-build", action="store_true", help="do not rebuild Tally-Backup.ps1 from src/ (use an already stamped/signed copy)")
+    parser.add_argument("--print-version", action="store_true", help="print the resolved app version and exit")
     args = parser.parse_args()
 
     source_version = read_version()
@@ -217,13 +215,18 @@ def main() -> int:
     else:
         version = latest_git_version() or source_version
 
+    if args.print_version:
+        print(version)
+        return 0
+
     if args.check:
         run_build_script("--check")
         check_installer_inputs()
         print(f"build-installer: inputs are valid (version {version})")
         return 0
 
-    run_build_script("--version", version)
+    if not args.no_build:
+        run_build_script("--version", version)
     check_installer_inputs()
 
     iscc = find_iscc(args.iscc)
