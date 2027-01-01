@@ -53,6 +53,7 @@ BeforeAll {
         'Get-Md5HexFromBase64',
         'Get-BackupFingerprint',
         'Resolve-HashCachePath',
+        'Get-LocalMd5CacheScope',
         'Get-RetryDelaySeconds',
         'Test-TransientStatusCode',
         'Get-SyncErrorType',
@@ -609,6 +610,29 @@ Describe 'MD5 hash cache' {
         $reloaded.Entries.ContainsKey('stale.001') | Should -Be $false
     }
 
+    It 'discards entries when the cache scope changes' {
+        $script:HashCacheDirty = $false
+        $cache = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([System.StringComparer]::Ordinal)
+        $nowTicks = [DateTime]::UtcNow.Ticks
+        Set-LocalMd5CacheEntry -Cache $cache -RelativePath 'FY/a.001' -Length 5 -LastWriteUtcTicks 100 -CreationUtcTicks 50 -Md5Base64 '1B2M2Y8AsgTpgAmY7PhCfg==' -ValidatedUtcTicks $nowTicks
+        $path = Join-Path $TestDrive 'scoped.hashcache.json'
+        Save-LocalMd5Cache -Path $path -Cache $cache -CurrentRelativePaths @('FY/a.001') -CacheScope 'scope-a'
+
+        $script:HashCacheDirty = $false
+        $same = Read-LocalMd5Cache -Path $path -CacheScope 'scope-a'
+        $same.Loaded | Should -Be $true
+        $same.Entries.ContainsKey('FY/a.001') | Should -Be $true
+
+        $script:HashCacheDirty = $false
+        $other = Read-LocalMd5Cache -Path $path -CacheScope 'scope-b'
+        $other.Entries.Count | Should -Be 0
+        $script:HashCacheDirty | Should -Be $true
+
+        $script:HashCacheDirty = $false
+        $unscoped = Read-LocalMd5Cache -Path $path
+        $unscoped.Entries.ContainsKey('FY/a.001') | Should -Be $true
+    }
+
     It 'rejects cache entries that changed identity or are too old' {
         $nowTicks = [DateTime]::UtcNow.Ticks
         $cache = New-Object 'System.Collections.Generic.Dictionary[string,object]' -ArgumentList ([System.StringComparer]::Ordinal)
@@ -623,6 +647,22 @@ Describe 'MD5 hash cache' {
         $oldTicks = [DateTime]::UtcNow.AddDays(-31).Ticks
         Set-LocalMd5CacheEntry -Cache $cache -RelativePath 'old.001' -Length 5 -LastWriteUtcTicks 100 -CreationUtcTicks 50 -Md5Base64 '1B2M2Y8AsgTpgAmY7PhCfg==' -ValidatedUtcTicks $oldTicks
         ($null -eq (Get-LocalMd5CacheEntry -Cache $cache -RelativePath 'old.001' -Identity $identity -RevalidateDays 30)) | Should -Be $true
+    }
+}
+
+Describe 'Get-LocalMd5CacheScope' {
+    It 'changes when the source or destination changes' {
+        $sourceA = Join-Path $TestDrive 'acme'
+        $sourceB = Join-Path $TestDrive 'beta'
+        $base = Get-LocalMd5CacheScope -SourcePath $sourceA -BucketName 'bucket-a' -BucketFolderPrefix 'root' -CompanySegment 'acme'
+        $otherSource = Get-LocalMd5CacheScope -SourcePath $sourceB -BucketName 'bucket-a' -BucketFolderPrefix 'root' -CompanySegment 'acme'
+        $otherBucket = Get-LocalMd5CacheScope -SourcePath $sourceA -BucketName 'bucket-b' -BucketFolderPrefix 'root' -CompanySegment 'acme'
+        $otherPrefix = Get-LocalMd5CacheScope -SourcePath $sourceA -BucketName 'bucket-a' -BucketFolderPrefix 'other' -CompanySegment 'acme'
+        $otherCompany = Get-LocalMd5CacheScope -SourcePath $sourceA -BucketName 'bucket-a' -BucketFolderPrefix 'root' -CompanySegment 'beta'
+        $base | Should -Not -Be $otherSource
+        $base | Should -Not -Be $otherBucket
+        $base | Should -Not -Be $otherPrefix
+        $base | Should -Not -Be $otherCompany
     }
 }
 

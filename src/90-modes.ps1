@@ -10,6 +10,7 @@ if ($isCloudLogFlushMode) {
 elseif ($isSyncMode) {
     $ProgressPreference = 'SilentlyContinue'
     $pathsValidated = $false
+    $localLogPathUnsafe = $false
 
     $script:CloudLogBuffer = New-Object System.Collections.ArrayList
     $script:CloudLogFlushed = $false
@@ -128,6 +129,30 @@ elseif ($isSyncMode) {
         if (-not $SourcePath -or -not $SourcePath.Trim()) {
             throw 'Missing required parameter: SourcePath.'
         }
+
+        # Resolve and validate the source/result paths first so no later
+        # validation failure can leave syncResultPathValid true and write the
+        # result file inside the backup source folder.
+        $SourcePath = Get-FullPath -Path $SourcePath
+        $sourcePathForCheck = Resolve-ComparablePath -Path $SourcePath
+        $script:LogPath = Get-FullPath -Path $script:LogPath
+        $logPathForCheck = Resolve-ComparablePath -Path $script:LogPath
+        if (Test-PathIsWithin -Path $logPathForCheck -ParentPath $sourcePathForCheck) {
+            # The detached cloud-log worker writes its local log lines to LogPath;
+            # never let it run when that path is inside the backup source.
+            $localLogPathUnsafe = $true
+        }
+        if ($syncResultPath) {
+            $resultPathForCheck = Resolve-ComparablePath -Path $syncResultPath
+            if (Test-PathIsWithin -Path $resultPathForCheck -ParentPath $sourcePathForCheck) {
+                $syncResultPathValid = $false
+                throw "ResultPath must be outside the backup source folder: $syncResultPath"
+            }
+        }
+        if ($localLogPathUnsafe) {
+            throw "LogPath must be outside the backup source folder: $script:LogPath"
+        }
+
         if (-not (Test-BucketUri -BucketUri $BucketUri)) {
             throw "Invalid BucketUri '$BucketUri'. Use a Cloud Storage URI like gs://langhar-tally-backup or gs://langhar-tally-backup/folder."
         }
@@ -138,8 +163,6 @@ elseif ($isSyncMode) {
             throw "Invalid GcpProjectId '$GcpProjectId'. Use a Google Cloud project ID like my-project-123."
         }
 
-        $SourcePath = Get-FullPath -Path $SourcePath
-        $script:LogPath = Get-FullPath -Path $script:LogPath
         $script:StatePath = Get-FullPath -Path $script:StatePath
         $hashCachePathCandidate = Resolve-HashCachePath -StatePath $script:StatePath -HashCachePath $HashCachePath
         if (-not $hashCachePathCandidate) {
@@ -147,13 +170,8 @@ elseif ($isSyncMode) {
         }
         $script:HashCachePath = Get-FullPath -Path $hashCachePathCandidate
 
-        $sourcePathForCheck = Resolve-ComparablePath -Path $SourcePath
-        $logPathForCheck = Resolve-ComparablePath -Path $script:LogPath
         $statePathForCheck = Resolve-ComparablePath -Path $script:StatePath
         $hashCachePathForCheck = Resolve-ComparablePath -Path $script:HashCachePath
-        if (Test-PathIsWithin -Path $logPathForCheck -ParentPath $sourcePathForCheck) {
-            throw "LogPath must be outside the backup source folder: $script:LogPath"
-        }
         if (Test-PathIsWithin -Path $statePathForCheck -ParentPath $sourcePathForCheck) {
             throw "StatePath must be outside the backup source folder: $script:StatePath"
         }
@@ -162,13 +180,6 @@ elseif ($isSyncMode) {
         }
         if ($hashCachePathForCheck -eq $statePathForCheck -or $hashCachePathForCheck -eq $logPathForCheck) {
             throw "HashCachePath must be different from StatePath and LogPath: $script:HashCachePath"
-        }
-        if ($syncResultPath) {
-            $resultPathForCheck = Resolve-ComparablePath -Path $syncResultPath
-            if (Test-PathIsWithin -Path $resultPathForCheck -ParentPath $sourcePathForCheck) {
-                $syncResultPathValid = $false
-                throw "ResultPath must be outside the backup source folder: $syncResultPath"
-            }
         }
         $pathsValidated = $true
 
@@ -217,6 +228,7 @@ elseif ($isSyncMode) {
         else {
             $companyPrefix = $companySegment
         }
+        $hashCacheScope = Get-LocalMd5CacheScope -SourcePath $SourcePath -BucketName $bucketName -BucketFolderPrefix $bucketFolderPrefix -CompanySegment $companySegment
 
         $files = @(Get-BackupSourceFiles -SourcePath $SourcePath)
         if ($files.Count -eq 0) {
@@ -293,12 +305,12 @@ elseif ($isSyncMode) {
         $versionTimestamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
 
         if ($DryRun) {
-            $dryRunHashCache = Read-LocalMd5Cache -Path $script:HashCachePath
+            $dryRunHashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope
             try {
                 $dryRunPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $dryRunHashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays -VersionTimestamp $versionTimestamp
             }
             finally {
-                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $dryRunHashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $dryRunHashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
             }
             $dryRunUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
             $dryRunUri = $dryRunUris[0]
@@ -436,7 +448,7 @@ elseif ($isSyncMode) {
                 # corruption, upgrade) fill them now instead of leaving the whole
                 # folder to be hashed synchronously during the next changed sync.
                 try {
-                    $warmHashCache = Read-LocalMd5Cache -Path $script:HashCachePath
+                    $warmHashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope
                     $warmCandidates = @(Get-LocalMd5CacheHashCandidates -Entries $backupEntries -Cache $warmHashCache.Entries -RevalidateDays $script:HashCacheRevalidateDays)
                     if ($warmCandidates.Count -gt 0) {
                         $warmStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -447,7 +459,7 @@ elseif ($isSyncMode) {
                                 $warmResults = (Complete-LocalMd5HashJob -Job $warmJob).Entries
                                 $warmJob = $null
                                 Merge-LocalMd5HashResults -Cache $warmHashCache.Entries -Results $warmResults
-                                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $warmHashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+                                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $warmHashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
                             }
                             finally {
                                 if ($null -ne $warmJob) {
@@ -488,12 +500,12 @@ elseif ($isSyncMode) {
         $targetUris = @($uploadFolders | ForEach-Object { 'gs://{0}/{1}' -f $bucketName, $_ })
         $targetUri = $targetUris[0]
 
-        $hashCache = Read-LocalMd5Cache -Path $script:HashCachePath
+        $hashCache = Read-LocalMd5Cache -Path $script:HashCachePath -CacheScope $hashCacheScope
         try {
             $mirrorPlan = New-GcsMirrorUploadPlan -Bucket $bucketName -JsonBase $script:GcsJsonBase -Entries $backupEntries -UploadFolders @($uploadFolders) -HashCache $hashCache.Entries -HashCacheRevalidateDays $script:HashCacheRevalidateDays -VersionTimestamp $versionTimestamp
         }
         finally {
-            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
         }
         $uploadEntries = $mirrorPlan.UploadEntries
         foreach ($entry in $uploadEntries) {
@@ -512,7 +524,7 @@ elseif ($isSyncMode) {
             $uploadedFileCount = Send-GcsUploadBatch -Bucket $bucketName -Entries $uploadEntries -HashCache $hashCache.Entries
         }
         finally {
-            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths
+            Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths $cacheRelativePaths -CacheScope $hashCacheScope
         }
         if ($uploadedFileCount -ne $uploadEntries.Count) {
             throw ('Uploaded file count mismatch: expected {0}, uploaded {1}.' -f $uploadEntries.Count, $uploadedFileCount)
@@ -580,7 +592,7 @@ elseif ($isSyncMode) {
                         [void]$remainingRelativePaths.Add([string]$entry.RelativePath)
                     }
                 }
-                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths @($remainingRelativePaths.ToArray())
+                Save-LocalMd5Cache -Path $script:HashCachePath -Cache $hashCache.Entries -CurrentRelativePaths @($remainingRelativePaths.ToArray()) -CacheScope $hashCacheScope
             }
             catch {
                 Write-LocalLogWarning ("Could not delete uploaded local files: {0}" -f $_.Exception.Message)
@@ -621,7 +633,7 @@ elseif ($isSyncMode) {
         $syncResultStatus = 'error'
         $syncResultMessage = $message
         $syncResultSnapshotUri = ''
-        if (-not $NoCloudLogging -and -not $script:CloudLoggingProjectId) {
+        if (-not $localLogPathUnsafe -and -not $NoCloudLogging -and -not $script:CloudLoggingProjectId) {
             try {
                 if (-not $script:Credential) {
                     Initialize-SyncCredential -ServiceAccountJson $ServiceAccountJson
@@ -684,7 +696,7 @@ elseif ($isSyncMode) {
                 # Preserve the original failure if logging is unavailable.
             }
         }
-        if (-not $failureLogged -and $script:CloudLoggingProjectId -and $null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
+        if (-not $localLogPathUnsafe -and -not $failureLogged -and $script:CloudLoggingProjectId -and $null -ne $script:CloudLogBuffer -and -not $script:CloudLogFlushed) {
             try {
                 Add-CloudLogBufferEntry -Message "ERROR: $message" -Severity 'ERROR' -Event 'sync_failed' -Fields $errorFields
             }
@@ -694,16 +706,32 @@ elseif ($isSyncMode) {
         exit 1
     }
     finally {
-        if ($syncResultPath -and $syncResultPathValid) {
+        $resultWriteSafe = $syncResultPathValid
+        if ($resultWriteSafe -and $syncResultPath -and $SourcePath -and $SourcePath.Trim()) {
+            try {
+                $finalSourcePathForCheck = Resolve-ComparablePath -Path (Get-FullPath -Path $SourcePath)
+                $finalResultPathForCheck = Resolve-ComparablePath -Path $syncResultPath
+                if (Test-PathIsWithin -Path $finalResultPathForCheck -ParentPath $finalSourcePathForCheck) {
+                    $resultWriteSafe = $false
+                }
+            }
+            catch {
+                $resultWriteSafe = $false
+            }
+        }
+        if ($syncResultPath -and $resultWriteSafe) {
             Write-SyncResultFile -Path $syncResultPath -Status $syncResultStatus -Message $syncResultMessage -SnapshotUri $syncResultSnapshotUri -FileCount $syncResultFileCount -CompanyName $syncResultCompany
         }
         # Optional cloud logging runs only after the sync result is durable, in a
         # detached worker with a total flush budget, so a slow logging endpoint
-        # cannot delay sync completion or tray feedback.
-        try {
-            Complete-CloudLogging
+        # cannot delay sync completion or tray feedback. Skip it entirely when
+        # LogPath is inside the backup source.
+        if (-not $localLogPathUnsafe) {
+            try {
+                Complete-CloudLogging
+            }
+            catch { }
         }
-        catch { }
         if ($syncMutex) {
             try { $syncMutex.ReleaseMutex() } catch { }
             try { $syncMutex.Dispose() } catch { }

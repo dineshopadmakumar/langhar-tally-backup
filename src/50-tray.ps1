@@ -998,7 +998,7 @@ function Show-SettingsDialog {
         $txtBucket.TabIndex = 0
         $ui.TxtBucket = $txtBucket
 
-        $lblBucketHint = New-SettingsHintLabel -Palette $palette -Text 'The backup folder name is used as the company folder in the bucket.' -Font $hintFont -MaxWidth $fieldControlWidth
+        $lblBucketHint = New-SettingsHintLabel -Palette $palette -Text 'The folder structure below the backup folder is mirrored into the bucket.' -Font $hintFont -MaxWidth $fieldControlWidth
         $bucketStack = New-StackPanel -Palette $palette -Controls @($txtBucket, $lblBucketHint)
 
         $rowBucket = New-FieldRow -Palette $palette -LabelText 'GCS bucket URI' -Control $bucketStack
@@ -1164,8 +1164,8 @@ function Show-SettingsDialog {
         Add-CardRow -Card $bodyLayout -Control $cardCloudLogging
 
         $tips = New-Object System.Windows.Forms.ToolTip
-        $tips.SetToolTip($txtSource, 'Folder containing the completed Tally backup files. Its name is used as the company folder.')
-        $tips.SetToolTip($txtBucket, 'Cloud Storage bucket. The backup folder name is normalised and appended automatically, e.g. gs://langhar-tally-backup/acme-co.')
+        $tips.SetToolTip($txtSource, 'Folder containing the completed Tally backup files. Its folder structure is mirrored into the bucket.')
+        $tips.SetToolTip($txtBucket, 'Cloud Storage bucket. Backup files are uploaded under the folder structure below the backup folder, e.g. gs://langhar-tally-backup/FY 26-27/...')
         $tips.SetToolTip($txtServiceAccount, 'Optional path to a service account key or gcloud ADC JSON file. Leave blank to use gcloud Application Default Credentials or the Compute Engine metadata server. The identity needs Storage Object Admin access to the bucket.')
         $tips.SetToolTip($numStable, 'The sync waits until no file in the backup folder has changed for this many minutes.')
         $tips.SetToolTip($numInterval, 'How often Tally Backup checks the backup folder for new completed backups.')
@@ -1248,7 +1248,7 @@ function Show-SettingsDialog {
                 return
             }
             if (-not (Test-BucketUri -BucketUri $bucketText)) {
-                Show-SettingsWarning -Form $dialogForm -Message 'Enter a Cloud Storage URI like gs://langhar-tally-backup. The backup folder name is added as the company folder automatically.' -Focus $currentUi.TxtBucket
+                Show-SettingsWarning -Form $dialogForm -Message 'Enter a Cloud Storage URI like gs://langhar-tally-backup.' -Focus $currentUi.TxtBucket
                 return
             }
             if (-not (Test-GcpProjectId -GcpProjectId $projectIdText)) {
@@ -1330,7 +1330,7 @@ function Show-SettingsDialog {
                 return
             }
             if (-not (Get-CompanySegmentFromSourcePath -Path $fullSource)) {
-                Show-SettingsWarning -Form $dialogForm -Message 'The backup folder name is used as the company name in the GCS path, but it has no usable letters or digits. Use a folder whose name identifies the company (for example Acme & Co becomes acme-co).' -Focus $currentUi.TxtSource
+                Show-SettingsWarning -Form $dialogForm -Message 'The backup folder name is used as the company name for sync state and Cloud Logging, but it has no usable letters or digits. Use a folder whose name identifies the company (for example Acme & Co becomes acme-co).' -Focus $currentUi.TxtSource
                 return
             }
             if ($logIsInsideSource) {
@@ -1421,18 +1421,26 @@ function Show-SettingsDialog {
 }
 
 function Open-LogFromTray {
-    if ($script:LogPath -and (Test-Path -LiteralPath $script:LogPath -PathType Leaf)) {
-        try {
-            Start-Process -FilePath $script:LogPath
-            return
-        }
-        catch { }
+    $logPath = [string]$script:LogPath
+    if (-not $logPath -or -not (Test-Path -LiteralPath $logPath -PathType Leaf)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            'No log file exists yet.',
+            'Tally Backup',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
     }
-    [System.Windows.Forms.MessageBox]::Show(
-        'No log file exists yet.',
-        'Tally Backup',
-        [System.Windows.Forms.MessageBoxButtons]::OK,
-        [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    try {
+        Start-Process -FilePath $logPath
+    }
+    catch {
+        $message = "Could not open the log file:`n`n$logPath`n`n" + $_.Exception.Message
+        [System.Windows.Forms.MessageBox]::Show(
+            $message,
+            'Tally Backup',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    }
 }
 
 function Show-FailureNotification {
@@ -1895,6 +1903,7 @@ function Complete-SyncRun {
             if ($resultStatus -eq 'pending') {
                 $script:NextRunAt = Get-PendingRetryAt -From $script:LastRunAt
             }
+            $script:LastNotifiedFailure = $null
             Update-TrayUi
             return
         }
@@ -1945,6 +1954,7 @@ function Complete-SyncRun {
         if ($exitCode -eq 2) {
             $script:NextRunAt = Get-PendingRetryAt -From $script:LastRunAt
         }
+        $script:LastNotifiedFailure = $null
         Update-TrayUi
         return
     }
@@ -1962,6 +1972,7 @@ function Complete-SyncRun {
     if ($skippedLine) {
         $script:LastResultKind = 'skipped'
         $script:LastResultDetail = [string]$skippedLine
+        $script:LastNotifiedFailure = $null
         Update-TrayUi
         return
     }
@@ -2067,14 +2078,15 @@ function Exit-TrayForUpdate {
 
 function Exit-TrayForRestart {
     if ($script:SyncProcess) {
+        # Never terminate an in-progress upload just because the installer or
+        # uninstaller asked the tray to close. Stop-tray waits for the tray
+        # mutex and reports the still-running state back to the installer, so
+        # the user can retry after the sync finishes or cancel it explicitly.
         try {
-            if (-not $script:SyncProcess.HasExited) {
-                $script:SyncProcess.Kill()
-            }
+            Write-LocalLogWarning 'Restart requested while a backup sync is running; the tray will stay open until the sync finishes. Run the installer or uninstaller again afterwards.'
         }
         catch { }
-        try { $script:SyncProcess.Dispose() } catch { }
-        $script:SyncProcess = $null
+        return
     }
 
     $script:Exiting = $true
@@ -2082,6 +2094,6 @@ function Exit-TrayForRestart {
         try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
         $script:Timer = $null
     }
-    Write-LocalLogWarning 'Restarting for an update: exiting the tray so the installed script can be replaced.'
+    Write-LocalLogWarning 'Restarting: exiting the tray so the application files can be replaced.'
     [System.Windows.Forms.Application]::Exit()
 }

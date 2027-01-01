@@ -113,6 +113,8 @@ begin
   NameLength := Length(LowerName);
   Result := (LowerName = 'sync-tally-backups.log') or
             (LowerName = 'sync-tally-backups.log.old');
+  if (not Result) and (NameLength > 13) and (Copy(LowerName, NameLength - 12, 13) = '.json.corrupt') then
+    Result := True;
   if (not Result) and (NameLength > 5) and (Copy(LowerName, NameLength - 4, 5) = '.json') then
   begin
     Result := (LowerName <> 'sync-tally-backups.result.json') and
