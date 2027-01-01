@@ -60,7 +60,14 @@ BeforeAll {
         'Get-CloudLogEventName',
         'ConvertTo-CloudLogLabelValue',
         'Add-CloudLogBufferEntry',
-        'Write-Log'
+        'Write-Log',
+        'Test-AppVersionString',
+        'ConvertTo-AppVersionParts',
+        'Compare-AppVersion',
+        'Test-AppUpdateAvailable',
+        'ConvertTo-UpdateInfoFromRelease',
+        'Get-BytesSha256Hex',
+        'Test-UpdateDigestMatch'
     )
     $definitions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
     foreach ($definition in $definitions) {
@@ -608,6 +615,49 @@ Describe 'New-GcsMirrorUploadPlan' {
         $plan = New-GcsMirrorUploadPlan -Bucket 'test-bucket' -JsonBase 'https://example.invalid/storage/v1' -Entries @($script:planEntry) -UploadFolders @('FY 26-27') -HashCache $null -VersionTimestamp '20261231-223500'
         $plan.UploadEntries.Count | Should -Be 1
         $plan.UploadEntries[0].FileName | Should -Be 'TDBK1800_100000-20261231-223500-2.001'
+    }
+}
+
+Describe 'Update version helpers' {
+    It 'compares versions with optional leading v and prerelease suffixes' {
+        Compare-AppVersion -Left '1.2.0' -Right '1.1.9' | Should -BeGreaterThan 0
+        Compare-AppVersion -Left 'v1.2.0' -Right '1.2.0' | Should -Be 0
+        Compare-AppVersion -Left '1.2.0' -Right '1.2.1' | Should -BeLessThan 0
+        Compare-AppVersion -Left '1.2.0' -Right '1.2.0-beta.1' | Should -BeGreaterThan 0
+    }
+
+    It 'detects only newer valid versions as updates' {
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion 'v1.0.1' | Should -Be $true
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion '1.0.0' | Should -Be $false
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion '0.9.9' | Should -Be $false
+        Test-AppUpdateAvailable -CurrentVersion '1.0.0' -LatestVersion 'not-a-version' | Should -Be $false
+    }
+
+    It 'selects the matching installer asset from a GitHub release payload' {
+        $payload = '{"tag_name":"v1.2.3","html_url":"https://github.com/dineshopadmakumar/langhar-tally-backup/releases/tag/v1.2.3","assets":[{"name":"notes.txt","browser_download_url":"https://github.com/dineshopadmakumar/langhar-tally-backup/releases/download/v1.2.3/notes.txt"},{"name":"Tally-Backup-Setup-1.2.3.exe","browser_download_url":"https://github.com/dineshopadmakumar/langhar-tally-backup/releases/download/v1.2.3/Tally-Backup-Setup-1.2.3.exe","size":1234,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}'
+        $info = ConvertTo-UpdateInfoFromRelease -Release ($payload | ConvertFrom-Json)
+        $info | Should -Not -BeNullOrEmpty
+        $info.Version | Should -Be '1.2.3'
+        $info.AssetName | Should -Be 'Tally-Backup-Setup-1.2.3.exe'
+        $info.DownloadUrl | Should -Be 'https://github.com/dineshopadmakumar/langhar-tally-backup/releases/download/v1.2.3/Tally-Backup-Setup-1.2.3.exe'
+        $info.Digest | Should -Be 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    }
+
+    It 'ignores releases without a matching installer asset or GitHub download URL' {
+        $noAsset = '{"tag_name":"v1.2.3","assets":[{"name":"Tally-Backup-Setup-9.9.9.exe","browser_download_url":"https://github.com/a/b/releases/download/v1.2.3/Tally-Backup-Setup-9.9.9.exe"}]}' | ConvertFrom-Json
+        ConvertTo-UpdateInfoFromRelease -Release $noAsset | Should -BeNullOrEmpty
+
+        $badUrl = '{"tag_name":"v1.2.3","assets":[{"name":"Tally-Backup-Setup-1.2.3.exe","browser_download_url":"https://example.com/Tally-Backup-Setup-1.2.3.exe"}]}' | ConvertFrom-Json
+        ConvertTo-UpdateInfoFromRelease -Release $badUrl | Should -BeNullOrEmpty
+    }
+
+    It 'verifies the optional SHA-256 installer digest' {
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes('tally')
+        $hex = Get-BytesSha256Hex -Bytes $bytes
+        Test-UpdateDigestMatch -Bytes $bytes -Digest ('sha256:' + $hex) | Should -Be $true
+        Test-UpdateDigestMatch -Bytes $bytes -Digest ('sha256:' + ('0' * 64)) | Should -Be $false
+        Test-UpdateDigestMatch -Bytes $bytes -Digest '' | Should -Be $true
+        Test-UpdateDigestMatch -Bytes $bytes -Digest 'md5:abc' | Should -Be $false
     }
 }
 

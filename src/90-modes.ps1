@@ -693,6 +693,7 @@ elseif ($isTrayMode) {
     $script:MenuItemRun = $null
     $script:MenuItemPause = $null
     $script:MenuItemCancel = $null
+    $script:MenuItemUpdate = $null
     $script:RestartEvent = $null
     $script:IconCache = $null
     $script:SettingsUi = $null
@@ -796,6 +797,11 @@ elseif ($isTrayMode) {
         $logItem.Add_Click({ Open-LogFromTray })
         [void]$script:Menu.Items.Add($logItem)
 
+        $script:MenuItemUpdate = New-Object System.Windows.Forms.ToolStripMenuItem
+        $script:MenuItemUpdate.Text = 'Check for updates...'
+        $script:MenuItemUpdate.Add_Click({ Invoke-UpdateMenuAction })
+        [void]$script:Menu.Items.Add($script:MenuItemUpdate)
+
         [void]$script:Menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 
         $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -852,6 +858,13 @@ elseif ($isTrayMode) {
                     Update-TrayUi
                 }
             }
+            try {
+                Update-TrayUpdateState
+            }
+            catch { }
+            if ($script:Exiting) {
+                return
+            }
             if (-not $script:Paused -and (Get-Date) -ge $script:NextRunAt) {
                 Start-SyncRun
             }
@@ -870,6 +883,8 @@ elseif ($isTrayMode) {
         }
         catch { }
 
+        $script:NextUpdateCheckAt = (Get-Date).AddSeconds([int]$script:UpdateFirstCheckDelaySeconds)
+        Complete-UpdateMarkerNotification
         Update-TrayUi
         $script:Timer.Start()
 
@@ -881,6 +896,7 @@ elseif ($isTrayMode) {
         [System.Windows.Forms.Application]::Run($context)
     }
     finally {
+        try { Stop-UpdateActivity } catch { }
         if ($script:Timer) {
             try { $script:Timer.Stop(); $script:Timer.Dispose() } catch { }
             $script:Timer = $null

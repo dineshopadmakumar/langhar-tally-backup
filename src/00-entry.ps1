@@ -15,9 +15,15 @@ Modes:
   Tray (default, -Tray)
     Shows the notification-area icon and settings dialog, runs scheduled syncs, shows
     failure notifications, tails the log, and manages startup registration. The menu
-    and tooltip show the app version. First-run Setup opens only when the installation
-    is unconfigured: missing credentials on a configured install show an error state
-    instead of blocking on Setup. A running sync can be cancelled from the menu, and a
+    and tooltip show the app version. While installed, the tray checks the GitHub
+    releases of dineshopadmakumar/langhar-tally-backup every 6 hours; when a newer
+    release with a Tally-Backup-Setup-<version>.exe asset exists, it downloads the
+    installer, waits for running syncs to finish, closes the tray, runs the installer
+    silently and restarts the tray. The tray menu has Check for updates... /
+    Update to vX... for manual checks, and Settings has an 'Install new releases
+    automatically' toggle (config AutoUpdate, default true). First-run Setup opens
+    only when the installation is unconfigured: missing credentials on a configured
+    install show an error state instead of blocking on Setup. A running sync can be cancelled from the menu, and a
     sync child that exceeds the 240-minute watchdog is terminated and reported as an
     error. A pending run (files still changing) is retried within two minutes instead
     of waiting the full sync interval.
@@ -37,9 +43,11 @@ Modes:
 
 Installation (Windows installer)
   Run Tally-Backup-Setup-<version>.exe (built with tools/build-installer.py from
-  installer/Tally-Backup.iss). The installer stops a running tray, installs the app
-  files, creates the Start Menu shortcut, and starts the tray again. Uninstall it from
-  Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
+  installer/Tally-Backup.iss; published on GitHub releases by pushing a v<version>
+  tag matching $script:AppVersion). The installer stops a running tray, installs the
+  app files, creates the Start Menu shortcut, and starts the tray again. Installed
+  copies update themselves from the latest GitHub release unless AutoUpdate is off.
+  Uninstall it from Windows Settings > Apps ("Tally Backup"); the uninstaller stops the tray, removes the
   HKCU Run value "LangharTallyBackup", and asks whether to delete settings, logs and
   sync state. Backup folders on disk and objects in Cloud Storage are never touched.
 

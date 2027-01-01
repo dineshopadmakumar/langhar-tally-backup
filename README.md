@@ -36,8 +36,25 @@ Cloud Storage are never touched by install or uninstall.
 
 ### Update
 
-Run the new installer. It stops the running tray, replaces the app files and
-restarts the tray. There is no separate launcher script.
+The tray tooltip and menu show the running version. Installed copies check the
+latest GitHub release of `dineshopadmakumar/langhar-tally-backup` shortly after
+startup and every 6 hours. When a newer release is published with a
+`Tally-Backup-Setup-<version>.exe` asset, the tray app downloads it (verifying
+the release SHA-256 digest when GitHub provides one), waits for any running sync
+to finish, closes, runs the installer silently and restarts the new version.
+
+- Use **Check for updates...** / **Update to vX...** in the tray menu to check or
+  install on demand.
+- Clear **Install new releases automatically** in Settings (config `AutoUpdate`,
+  default `true`) to only be notified of new releases.
+- You can still run the new installer manually; it stops the running tray,
+  replaces the app files and restarts the tray. There is no separate launcher
+  script.
+
+To publish a release, bump `$script:AppVersion` in `src/00-entry.ps1`, rebuild
+(`python3 tools/build.py`), commit, and push a `v<version>` tag. The GitHub
+Actions workflow builds `dist/Tally-Backup-Setup-<version>.exe` and attaches it
+to the release.
 
 ### Uninstall
 

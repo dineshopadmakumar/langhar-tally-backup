@@ -7,5 +7,6 @@
   "StableMinutes": 5,
   "SyncIntervalMinutes": 15,
   "StartWithWindows": true,
-  "ShowNotifications": true
+  "ShowNotifications": true,
+  "AutoUpdate": true
 }
